@@ -691,6 +691,10 @@ async function loadCharacterData() {
   for (const a of state.assets) state.myTypes.add(a.type_id);
   for (const o of state.openOrders) state.myTypes.add(o.type_id);
   for (const t of state.transactions) state.myTypes.add(t.type_id);
+  // Names for every place an item sits or is going, so rows never show a bare id.
+  await resolveNames([
+    ...state.assets.map((a) => a.location_id),
+  ]);
 
   // station owner for broker-fee standings term (NPC stations only):
   // owner corporation from the SDE station record, its faction from
@@ -709,6 +713,16 @@ async function loadCharacterData() {
   updateSessionUI();
   if (failed.length) toast("Connected, but some data failed (usually a missing scope): " + failed.join(", ") + ". Re-authorize with the scopes listed in the help.", 9000);
   return { failed, hubChanged };
+}
+/* Types you hold at this hub (or have a sell order on here): their 30-day
+   history is fetched too, so the SELL step in the action list can apply
+   the not-below-average guard even when the item is no buy flip. */
+function heldTypeIds(byType) {
+  if (!state.hasAuth || !byType) return [];
+  const ids = new Set();
+  for (const a of state.assets || []) if (a.location_id === state.hubId) ids.add(a.type_id);
+  for (const o of state.openOrders || []) if (!o.is_buy_order && o.location_id === state.hubId) ids.add(o.type_id);
+  return [...ids].filter((t) => byType.has(t));
 }
 function updateSessionUI() {
   const has = !!state.accessToken;
@@ -1031,7 +1045,7 @@ async function analyze() {
       const add = [...state.myTypes].filter((t) => !byType.has(t));
       if (add.length) await resolveNames(add);
     }
-    const candIds = prefilterCandidates(byType);
+    const candIds = [...new Set([...prefilterCandidates(byType), ...heldTypeIds(byType)])];
     progress(0.72, 'Fetching 30-day market history for ' + candIds.length + ' candidate(s) (volume/day)…');
     const hist = await fetchHistory(state.regionId, candIds, (done, total) => progress(0.72 + 0.16 * (total ? done / total : 1), 'Market history: ' + done + '/' + total + '…'));
     marketDataLoaded = true; // history was fetched against empty market data: this run counts as loaded, so the next one will not burst
@@ -1078,7 +1092,8 @@ async function applyFilters() {
   $("exportBtn").disabled = !state.rows.length;
   if (state.hasAuth) updateSessionUI();
   if (state.analyzing) return;
-  const missing = prefilterCandidates(state.byType).filter((tid) => !state.histMap.has(tid));
+  const wanted = new Set([...prefilterCandidates(state.byType), ...heldTypeIds(state.byType)]);
+  const missing = [...wanted].filter((tid) => !state.histMap.has(tid));
   if (!missing.length) return;
   const seq = ++histFetchSeq, byType = state.byType;
   const hist = await fetchHistory(state.regionId, missing, (done, total) => progress(0.72 + 0.16 * (total ? done / total : 1), 'Market history: ' + done + '/' + total + '…'));
@@ -1183,19 +1198,23 @@ function buildRows(byType, hist) {
       fees, book, hist: h,
       myBuyOrders, mySellOrders, heldHubQty, buyPriceForMe, sellPriceForMe,
       buyTargetExMe, sellTargetExMe, buyQtyPlan, sellQtyPlan,
-      bestBuyExMe, bestSellExMe,
+      bestBuyExMe, bestSellExMe, sellOnly: false,
       iskPerDay: profitUnit * volDay,
       actionText: "", // filled just below, once the row exists
     };
     row.actionText = buildActions(row).map((a) => `${a.text}`).join(" Then: ");
-    if (profitUnit <= 0) continue; // automatic: profitable after your fees only
-    if (hideExtremesOn() && isExtremeSpread(buyBid, sellAsk, hs.refMedian)) continue;
-    if (capPool > 0 && capital > capPool && !mine) continue; // automatic: capital per item within your trading capital
+    const sellOnly = heldHubQty > 0 && !belowAvg(row, row.sellPriceForMe); // sell stock here, even if the flip does not pay
+    row.sellOnly = sellOnly;
+    if (!sellOnly) {
+      if (profitUnit <= 0) continue; // automatic: profitable after your fees only
+      if (hideExtremesOn() && isExtremeSpread(buyBid, sellAsk, hs.refMedian)) continue;
+      if (capPool > 0 && capital > capPool && !mine) continue; // automatic: capital per item within your trading capital
+    }
     if (!buildActions(row).length) continue; // only show actions you can actually perform now
     rows.push(row);
   }
   const picked = pickAutoFilters(rows, fees, capPool);
-  const kept = rows.filter((r) => r.margin >= picked.margin && r.volDay >= picked.vol && r.iskPerDay >= picked.iskDay);
+  const kept = rows.filter((r) => r.sellOnly || (r.margin >= picked.margin && r.volDay >= picked.vol && r.iskPerDay >= picked.iskDay));
   rows.length = 0; rows.push(...kept);
   applyCapitalBudget(rows, capPool); // fund the buys from one wallet, best ISK/day first
   picked.knownCap = state.capitalPlan ? state.capitalPlan.known : false;
@@ -1630,9 +1649,16 @@ function bind() {
     ev.preventDefault();
     const msg = $("tokenMsg"); msg.textContent = ""; msg.className = "msg";
     const btn = $("connectBtn"); btn.disabled = true; btn.textContent = "Connecting…";
+    const refresh = $("refreshToken").value.trim();
+    const clientId = $("clientId").value.trim();
+    if (!refresh || !clientId) {
+      msg.className = "msg err";
+      msg.textContent = "Connect failed: paste your token and your Client ID. Both are required.";
+      btn.disabled = false; btn.textContent = "Connect";
+      return;
+    }
     try {
-      await connectWithRefreshToken($("refreshToken").value.trim(),
-        $("clientId").value.trim());
+      await connectWithRefreshToken(refresh, clientId);
       const { failed, hubChanged } = await loadCharacterData();
       // resolve names for assets/orders so tables read nicely
       await resolveNames([...state.openOrders.map((o) => o.type_id), ...state.assets.map((a) => a.type_id), state.hubId]);
