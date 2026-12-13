@@ -1300,6 +1300,8 @@ function updateSessionUI() {
 }
 function forgetSession() {
 	clearTimeout(autoRefreshTimer);
+	clearTimeout(delayTimer);
+	delayWakeAt = 0;
 	dueAtByGroup.clear();
 	nextRefreshAt = 0;
 	esiCache.clear();
@@ -2177,7 +2179,7 @@ function applyCapitalBudget(rows) {
 					});
 					if (q !== a.qty) r.sellQtyPlan = q;
 				}
-			} else if (a.kind !== "cancel") {
+			} else if (a.kind !== "cancel" && a.kind !== "wait") {
 				const cost = actionUpfrontCost(r, a);
 				if (cost <= remaining) remaining -= cost;
 				else denied.add(stepKey(a));
@@ -2225,6 +2227,60 @@ function applySlotBudget(rows) {
 	for (let i = rows.length - 1; i >= 0; i--)
 		if (!buildActions(rows[i]).length) rows.splice(i, 1);
 }
+/* Operation delay: an order can be changed or cancelled only 5 minutes
+   after you place or change it (the in-game "Operation Delay" dialog).
+   ESI has no last-modified field, but changing a price resets the
+   order's issued date, so issued + 5 minutes is the earliest time the
+   game accepts the next change. A blocked reprice/cancel becomes a
+   WAIT step that names the intended change and the time left; it costs
+   nothing and needs no slot, and it flips to the real step at expiry. */
+const OPERATION_DELAY_MS = 5 * 60 * 1000;
+function operationWaitMs(o, now = Date.now()) {
+	if (!o || !o.issued) return 0;
+	const issued = new Date(o.issued).getTime();
+	if (!isFinite(issued)) return 0;
+	return Math.max(0, issued + OPERATION_DELAY_MS - now);
+}
+function fmtWait(ms, compact = false) {
+	const totalSec = Math.max(0, Math.ceil(ms / 1000));
+	const m = Math.floor(totalSec / 60),
+		s = totalSec % 60;
+	if (compact) return (m ? m + "m " : "") + s + "s";
+	const parts = [];
+	if (m) parts.push(m + " minute" + (m === 1 ? "" : "s"));
+	if (s || !parts.length) parts.push(s + " second" + (s === 1 ? "" : "s"));
+	return parts.join(" and ");
+}
+function waitStep(o, intendedKind, text, waitMs) {
+	return {
+		kind: "wait",
+		intendedKind,
+		qty: o.volume_remain,
+		from: o.price,
+		price: o.price,
+		orderId: o.order_id,
+		waitMs,
+		expiresAt: Date.now() + waitMs,
+		text,
+	};
+}
+let delayTimer = 0,
+	delayWakeAt = 0;
+function scheduleDelayRefresh(expiresAt) {
+	if (!expiresAt) return;
+	if (delayWakeAt && delayWakeAt <= expiresAt) return; // an earlier wake rebuilds every row
+	delayWakeAt = expiresAt;
+	clearTimeout(delayTimer);
+	delayTimer = setTimeout(
+		() => {
+			delayTimer = 0;
+			delayWakeAt = 0;
+			if (state.byType && !state.analyzing) applyFilters();
+			else scheduleAnalyze();
+		},
+		Math.max(250, expiresAt - Date.now() + 250),
+	);
+}
 function buildActions(r) {
 	/* Only actions the user can perform right now are returned:
 	 * - buy: docked + connected, a free order slot, wallet covers the full
@@ -2235,7 +2291,10 @@ function buildActions(r) {
 	 *   Never a future sale of units not yet bought.
 	 * - reprice: only for the user's own open orders at this hub, only when
 	 *   the order is beaten, and only when the wallet covers the escrow
-	 *   top-up (buy) or relist fee it costs now. Cancel: free, always shown. */
+	 *   top-up (buy) or relist fee it costs now. Cancel: free, always shown.
+	 * - wait: the same reprice/cancel, but the order is still inside its
+	 *   5-minute operation delay, so the game would refuse it now. Shown
+	 *   with the time left instead of as an action you can do now. */
 	const steps = [];
 	if (!state.hasAuth || state.docked !== true || !state.hubId) return steps;
 	const freeSlots = freeOrderSlots() ?? 0;
@@ -2252,13 +2311,15 @@ function buildActions(r) {
 		const net =
 			r.sellPriceForMe * (1 - r.fees.salesTax - r.fees.broker) -
 			o.price * (1 + r.fees.broker);
+		const waitMs = operationWaitMs(o);
 		if (o.is_buy_order && net < 0) {
-			steps.push({
-				kind: "cancel",
-				qty: o.volume_remain,
-				price: o.price,
-				text: `Cancel your buy at ${fmtIsk(o.price)} for ${fmtNum(o.volume_remain)} units. You would lose ${fmtIsk(Math.abs(net))} per unit at the sell price of ${fmtIsk(r.sellPriceForMe)}.`,
-			});
+			const text = `Cancel your buy at ${fmtIsk(o.price)} for ${fmtNum(o.volume_remain)} units. You would lose ${fmtIsk(Math.abs(net))} per unit at the sell price of ${fmtIsk(r.sellPriceForMe)}.`;
+			if (waitMs > 0) {
+				scheduleDelayRefresh(Date.now() + waitMs);
+				steps.push(waitStep(o, "cancel", `${text} You cannot do this yet: the operation delay ends in ${fmtWait(waitMs)}.`, waitMs));
+			} else {
+				steps.push({ kind: "cancel", qty: o.volume_remain, price: o.price, orderId: o.order_id, text });
+			}
 		} else if (
 			r.buyTargetExMe != null &&
 			o.price < r.buyTargetExMe &&
@@ -2272,7 +2333,10 @@ function buildActions(r) {
 				orderId: o.order_id,
 				text: `Reprice your buy: change ${fmtIsk(o.price)} to ${fmtIsk(r.buyPriceForMe)} for ${fmtNum(o.volume_remain)} units. You are beaten by ${fmtIsk(r.buyTargetExMe)}.`,
 			};
-			if (payableOk(st)) steps.push(st);
+			if (waitMs > 0) {
+				scheduleDelayRefresh(Date.now() + waitMs);
+				steps.push(waitStep(o, "reprice-buy", `${st.text} You cannot do this yet: the operation delay ends in ${fmtWait(waitMs)}.`, waitMs));
+			} else if (payableOk(st)) steps.push(st);
 		}
 	}
 
@@ -2345,7 +2409,11 @@ function buildActions(r) {
 				orderId: o.order_id,
 				text: `Reprice your sell: change ${fmtIsk(o.price)} to ${fmtIsk(r.sellPriceForMe)} for ${fmtNum(o.volume_remain)} units. ${fmtIsk(r.sellTargetExMe)} is lower than you.`,
 			};
-			if (payableOk(st)) steps.push(st);
+			const waitMs = operationWaitMs(o);
+			if (waitMs > 0) {
+				scheduleDelayRefresh(Date.now() + waitMs);
+				steps.push(waitStep(o, "reprice-sell", `${st.text} You cannot do this yet: the operation delay ends in ${fmtWait(waitMs)}.`, waitMs));
+			} else if (payableOk(st)) steps.push(st);
 		}
 	}
 	return steps;
@@ -2356,10 +2424,12 @@ const ACTION_VERB = {
 	"reprice-buy": "REPRICE BUY",
 	"reprice-sell": "REPRICE SELL",
 	cancel: "CANCEL",
+	wait: "WAIT",
 };
 function actionShort(a) {
 	if (!a) return "—";
 	if (a.short) return a.short;
+	if (a.kind === "wait") return fmtWait(a.waitMs, true);
 	const q = a.qty ? fmtNum(a.qty) + " × " : "";
 	const p = fmtPriceCopy(a.price);
 	if (a.kind === "reprice-buy" || a.kind === "reprice-sell")
@@ -2480,18 +2550,20 @@ function renderTable() {
 		const actTd = el("td", "doaction");
 		const actBox = el("div", "actsteps");
 		actsSteps.forEach((a) => {
-			const line = el("button", "actstep " + a.kind);
-			line.type = "button";
+			const line = el(a.kind === "wait" ? "div" : "button", "actstep " + a.kind);
+			if (a.kind !== "wait") line.type = "button";
 			const short = actionShort(a);
 			line.title =
-				a.text +
-				" — Copy " +
-				fmtPriceCopy(a.price) +
-				" ISK and open " +
-				r.name +
-				" in your in-game market window";
+				a.kind === "wait"
+					? a.text
+					: a.text +
+							" — Copy " +
+							fmtPriceCopy(a.price) +
+							" ISK and open " +
+							r.name +
+							" in your in-game market window";
 			line.setAttribute("aria-label", line.title);
-			line.onclick = () => onActionClick(r, a);
+			if (a.kind !== "wait") line.onclick = () => onActionClick(r, a);
 			const verb = el(
 				"span",
 				"actverb " + a.kind,
@@ -2599,6 +2671,10 @@ async function openMarketDetails(typeId) {
 	}
 }
 async function onActionClick(r, a) {
+	if (a && a.kind === "wait") {
+		toast(a.text, 9000);
+		return;
+	}
 	// Suggested price for THIS step (buy/sell/reprice/cancel all carry it).
 	const price =
 		a && a.price != null
@@ -2720,7 +2796,7 @@ function showDetail(r) {
 				? myOrders
 						.map(
 							(o) =>
-								`<li>${o.is_buy_order ? "BUY" : "SELL"} ${fmtIsk(o.price)} × ${fmtNum(o.volume_remain)} — issued ${esc(o.issued.slice(0, 10))} (${Math.round(daysOld(o.issued))}d ago). Suggested: ${o.is_buy_order ? (aboveAvg(r, r.buyBid) ? "— (above the average price)" : fmtIsk(r.buyBid)) : belowAvg(r, r.sellAsk) ? "— (below the average price)" : fmtIsk(r.sellAsk)}.${o.is_buy_order && o.price < r.buyBid ? " <span class='neg'>You're undercut — raise or wait.</span>" : ""}${!o.is_buy_order && o.price > r.sellAsk ? " <span class='neg'>You're overpriced — undercut to win sales.</span>" : ""}</li>`,
+								`<li>${o.is_buy_order ? "BUY" : "SELL"} ${fmtIsk(o.price)} × ${fmtNum(o.volume_remain)} — issued ${esc(o.issued.slice(0, 10))} (${Math.round(daysOld(o.issued))}d ago). Suggested: ${o.is_buy_order ? (aboveAvg(r, r.buyBid) ? "— (above the average price)" : fmtIsk(r.buyBid)) : belowAvg(r, r.sellAsk) ? "— (below the average price)" : fmtIsk(r.sellAsk)}.${o.is_buy_order && o.price < r.buyBid ? " <span class='neg'>You're undercut — raise or wait.</span>" : ""}${!o.is_buy_order && o.price > r.sellAsk ? " <span class='neg'>You're overpriced — undercut to win sales.</span>" : ""}${operationWaitMs(o) > 0 ? " <span class='neg'>Operation delay: you can change or cancel this order in " + fmtWait(operationWaitMs(o)) + ".</span>" : ""}</li>`,
 						)
 						.join("")
 				: "<li>No open order of yours on this item.</li>") +
@@ -2758,7 +2834,9 @@ function showDetail(r) {
 					? buildActions(r)
 							.map(
 								(a, i) =>
-									`<button type="button" class="actstep ${a.kind}" data-act="${i}" title="Copy ${fmtPriceCopy(a.price)} ISK and open ${esc(r.name)} in your in-game market window"><span class="actverb ${a.kind}">${ACTION_VERB[a.kind] || a.kind.toUpperCase()}</span> ${esc(a.text)}</button>`,
+									a.kind === "wait"
+										? `<div class="actstep ${a.kind}" title="${esc(a.text)}"><span class="actverb ${a.kind}">${ACTION_VERB[a.kind] || a.kind.toUpperCase()}</span> ${esc(a.text)}</div>`
+										: `<button type="button" class="actstep ${a.kind}" data-act="${i}" title="Copy ${fmtPriceCopy(a.price)} ISK and open ${esc(r.name)} in your in-game market window"><span class="actverb ${a.kind}">${ACTION_VERB[a.kind] || a.kind.toUpperCase()}</span> ${esc(a.text)}</button>`,
 							)
 							.join("")
 					: '<p class="muted small">No action you can perform right now for this item.</p>'
@@ -3031,6 +3109,13 @@ async function restoreSession() {
 
 document.addEventListener("visibilitychange", () => {
 	if (document.hidden || !autoRefreshWanted) return;
+	if (delayWakeAt && Date.now() >= delayWakeAt && state.byType && !state.analyzing) {
+		clearTimeout(delayTimer);
+		delayTimer = 0;
+		delayWakeAt = 0;
+		applyFilters();
+		return;
+	}
 	if (
 		nextRefreshAt &&
 		Date.now() >= nextRefreshAt &&

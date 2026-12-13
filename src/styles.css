@@ -597,6 +597,19 @@ dialog::backdrop {
 .actstep.cancel {
 	border-left-color: var(--bad);
 }
+div.actstep {
+	width: 100%;
+	cursor: default;
+}
+.actstep.wait {
+	border-left-color: var(--muted);
+	border-style: dashed;
+	color: var(--muted);
+}
+div.actstep.wait:hover {
+	border-color: var(--line2);
+	filter: none;
+}
 .actverb {
 	font-weight: 800;
 	font-size: 0.72rem;
@@ -615,6 +628,9 @@ dialog::backdrop {
 }
 .actverb.cancel {
 	color: var(--bad);
+}
+.actverb.wait {
+	color: var(--muted);
 }
 .actarrow {
 	color: var(--muted);
