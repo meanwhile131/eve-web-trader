@@ -63,6 +63,8 @@ const state = {
 	corpId: 0,
 	corpName: "",
 	corpWallets: null,
+	corpAssets: null, // null = not loaded or not allowed; [] = loaded, corp holds nothing
+	corpAssetsError: "", // set when the scope/role blocks the load, so the UI can say why
 	openOrders: [],
 	orderHistory: [],
 	assets: [],
@@ -188,7 +190,9 @@ function esiLabel(path) {
 	if (path.includes("/orders/history")) return "Loading your order history…";
 	if (path.includes("/orders/")) return "Loading your open orders…";
 	if (path.includes("/wallet/")) return "Loading your wallet…";
-	if (path.includes("/assets/")) return "Loading your assets…";
+	if (path.includes("/corporations/") && path.includes("/assets"))
+		return "Loading corporation assets (including deliveries)…";
+	if (path.includes("/assets/")) return "Loading your assets…"; // char assets: /characters/{id}/assets/
 	if (path.includes("/skills/")) return "Loading your skills…";
 	if (path.includes("/standings/")) return "Loading your standings…";
 	if (path.includes("/location/")) return "Loading your current location…";
@@ -532,7 +536,7 @@ const CHEAP_POLL_MS = 3600000; // fallback for resources that send no usable Exp
    to load. */
 const GROUP_LABEL = {
 	char: "your data",
-	corp: "corp wallet",
+	corp: "corp wallet and assets",
 	structure: "hub structure",
 	market: "market orders",
 	history: "market history",
@@ -607,6 +611,7 @@ async function refreshGroup(group) {
 			[
 				...state.openOrders.map((o) => o.type_id),
 				...state.assets.map((a) => a.type_id),
+				...(state.corpAssets || []).map((a) => a.type_id),
 			],
 			(done, total) =>
 				progress(total ? done / total : 1, `Item names: ${done}/${total}…`),
@@ -622,6 +627,18 @@ async function refreshGroup(group) {
 	if (group === "corp") {
 		if (!state.corpId) return;
 		await loadCorporationWallets(state.corpId);
+		await loadCorporationAssets(state.corpId);
+		// Resolve names for any new corp types/locations so the rebuilt rows
+		// and the detail dialog never show a bare id for a delivery item.
+		if (state.corpAssets && state.corpAssets.length)
+			await resolveNames(
+				[
+					...state.corpAssets.map((a) => a.type_id),
+					...state.corpAssets.map((a) => a.location_id),
+				],
+				(done, total) =>
+					progress(total ? done / total : 1, `Item names: ${done}/${total}…`),
+			);
 		updateSessionUI();
 		if (state.byType) applyFilters();
 		return;
@@ -1005,6 +1022,82 @@ async function loadCorporationWallets(corpId) {
 		return null;
 	}
 }
+/* Corporations/{id}/assets/:
+   GET /corporations/{corporation_id}/assets/ (paginated, auth).
+   Scope: esi-assets.read_corporation_assets.v1. Role: Director.
+   Each asset has: item_id, type_id, quantity, location_id,
+   location_flag, location_type, is_singleton[, is_blueprint_copy].
+   location_flag = "CorpDeliveries" means the item is in Corporation
+   deliveries at that location_id. CorpSAG1..7 are the corp hangar
+   divisions; Hangar/HangarAll is the corp hangar at a station.
+   Delivery units count as sellable stock at the hub, like corp hangar
+   units: the sell steps include them. The trader moves them to a
+   hangar himself; the tool does not need a step for that.
+   This function only loads and stores the list. It does not merge it
+   into state.assets: held quantities read both lists (see below), so
+   the detail dialog can tell your items apart from corp items.
+   403 (no scope or not Director/CEO) is treated as unavailable, not a
+   hard failure, exactly like the corp wallet above. */
+async function loadCorporationAssets(corpId) {
+	state.corpAssets = null;
+	state.corpAssetsError = "";
+	if (!corpId) return null;
+	if (!state.scopes.includes("esi-assets.read_corporation_assets.v1")) {
+		state.corpAssetsError =
+			"missing scope esi-assets.read_corporation_assets.v1";
+		return null;
+	}
+	try {
+		const assets = await esi(`/corporations/${corpId}/assets/`, {
+			auth: true,
+			paginateAll: true,
+		});
+		state.corpAssets = Array.isArray(assets) ? assets : [];
+		return state.corpAssets;
+	} catch (e) {
+		// 403 = no Director role (or scope); treat as unavailable, not a hard failure
+		if (e.status !== 403)
+			toast(
+				"Corporation assets unavailable: " + (e.message || e.status),
+				7000,
+			);
+		state.corpAssetsError =
+			e.status === 403
+				? "forbidden (needs Director role and esi-assets.read_corporation_assets.v1)"
+				: e.message || "failed to load";
+		state.corpAssets = null;
+		return null;
+	}
+}
+/* All units of a type that count for the sell steps: your items plus
+   corp items at this hub. Delivery units are counted apart only so
+   the table can say where they are; the sell steps include them. */
+function heldQtyAtHub(tid) {
+	let mine = 0,
+		corpHangar = 0,
+		corpDeliveries = 0;
+	for (const a of state.assets || [])
+		if (a.type_id === tid && a.location_id === state.hubId)
+			mine += a.quantity || 0;
+	for (const a of state.corpAssets || []) {
+		if (a.type_id !== tid || a.location_id !== state.hubId) continue;
+		if (a.location_flag === "CorpDeliveries")
+			corpDeliveries += a.quantity || 0;
+		else corpHangar += a.quantity || 0;
+	}
+	return { mine, corpHangar, corpDeliveries };
+}
+/* Types with stock at this hub (your items, corp hangar, or corp
+   deliveries): history is fetched for them too, so the sell guard can
+   apply even when the item is no buy flip. */
+function heldTypeIdsAtHub() {
+	const ids = new Set();
+	for (const a of state.assets || [])
+		if (a.location_id === state.hubId) ids.add(a.type_id);
+	for (const a of state.corpAssets || [])
+		if (a.location_id === state.hubId) ids.add(a.type_id);
+	return ids;
+}
 
 /* ---------- current character location (the hub) ---------- */
 /* ESI /characters/{id}/location/ needs esi-location.read_location.v1 and
@@ -1169,6 +1262,7 @@ async function loadCharacterData() {
 	state.charName = charInfo.name || state.charName;
 	state.corpId = charInfo.corporation_id || 0;
 	await loadCorporationWallets(state.corpId);
+	await loadCorporationAssets(state.corpId);
 	const sk = grab(skillsRes, "skills", { skills: [] });
 	state.skills = {};
 	for (const s of sk.skills || []) state.skills[s.skill_id] = s;
@@ -1191,11 +1285,15 @@ async function loadCharacterData() {
 	// expand assets that sit inside other containers are returned too; keep location-hub items mainly
 	state.myTypes = new Set();
 	for (const a of state.assets) state.myTypes.add(a.type_id);
+	for (const a of state.corpAssets || []) state.myTypes.add(a.type_id);
 	for (const o of state.openOrders) state.myTypes.add(o.type_id);
 	for (const t of state.transactions) state.myTypes.add(t.type_id);
 	// Names for every place an item sits or is going, so rows never show a bare id.
 	await resolveNames(
-		[...state.assets.map((a) => a.location_id)],
+		[
+			...state.assets.map((a) => a.location_id),
+			...(state.corpAssets || []).map((a) => a.location_id),
+		],
 		(done, total) =>
 			progress(total ? done / total : 1, `Item names: ${done}/${total}…`),
 	);
@@ -1233,14 +1331,13 @@ async function loadCharacterData() {
 		);
 	return { failed, hubChanged };
 }
-/* Types you hold at this hub (or have a sell order on here): their 30-day
+/* Types you hold at this hub (your items, corp hangar, or corp
+   deliveries) or have a sell order on here: their 30-day
    history is fetched too, so the SELL step in the action list can apply
    the not-below-average guard even when the item is no buy flip. */
 function heldTypeIds(byType) {
 	if (!state.hasAuth || !byType) return [];
-	const ids = new Set();
-	for (const a of state.assets || [])
-		if (a.location_id === state.hubId) ids.add(a.type_id);
+	const ids = heldTypeIdsAtHub();
 	for (const o of state.openOrders || [])
 		if (!o.is_buy_order && o.location_id === state.hubId) ids.add(o.type_id);
 	return [...ids].filter((t) => byType.has(t));
@@ -1265,6 +1362,17 @@ function updateSessionUI() {
 	if (ct != null)
 		$("charMeta").textContent +=
 			` · Corp (${state.corpName || state.corpId}) ${fmtIsk(ct)}${useCorpWallet() ? " (counted)" : ""}`;
+	if (Array.isArray(state.corpAssets)) {
+		const del = state.corpAssets.filter(
+			(a) => a.location_flag === "CorpDeliveries",
+		).length;
+		$("charMeta").textContent +=
+			` · Corp items ${fmtNum(state.corpAssets.length)}` +
+			(del ? ` (${fmtNum(del)} in deliveries)` : "") +
+			" (counted for sells)";
+	} else if (state.corpAssetsError)
+		$("charMeta").textContent +=
+			" · Corp items not checked: " + state.corpAssetsError;
 	$("scopesPill").textContent =
 		"scopes: " +
 		(state.scopes.length
@@ -1321,6 +1429,8 @@ function forgetSession() {
 	state.corpId = 0;
 	state.corpName = "";
 	state.corpWallets = null;
+	state.corpAssets = null;
+	state.corpAssetsError = "";
 	state.openOrders = [];
 	state.orderHistory = [];
 	state.assets = [];
@@ -1534,11 +1644,7 @@ function prefilterCandidates(byType) {
 			.filter((o) => o.location_id === state.hubId)
 			.map((o) => o.type_id),
 	);
-	const heldHubTypes = new Set(
-		state.assets
-			.filter((a) => a.location_id === state.hubId)
-			.map((a) => a.type_id),
-	);
+	const heldHubTypes = heldTypeIdsAtHub();
 	const cand = [];
 	for (const [tid, book] of byType) {
 		const name = state.names.get(tid) || "Type " + tid;
@@ -1999,18 +2105,21 @@ function buildRows(byType, hist) {
 				: sellTargetExMe == null
 					? myLowSell
 					: Math.min(myLowSell, sellTargetExMe);
-		const heldHubQty = state.hasAuth
-			? state.assets
-					.filter((a) => a.type_id === tid && a.location_id === state.hubId)
-					.reduce((s, a) => s + (a.quantity || 0), 0)
-			: 0;
+		const heldParts = state.hasAuth
+			? heldQtyAtHub(tid)
+			: { mine: 0, corpHangar: 0, corpDeliveries: 0 };
+		// Units you can list: your items, corp hangar items, and corp
+		// delivery items here. The trader moves delivery items himself.
+		const heldHubQty =
+			heldParts.mine + heldParts.corpHangar + heldParts.corpDeliveries;
+		const corpDeliveryQty = heldParts.corpDeliveries;
 		// Buy quantity for the flip step: one day's volume, capped at 50 units
 		// (same cap as the Capital column), and capped by what the wallet can pay.
 		let buyQtyPlan =
 			volDay > 0 ? Math.max(1, Math.min(50, Math.round(volDay))) : 1;
 		if (capPool > 0 && buyCost > 0)
 			buyQtyPlan = Math.min(buyQtyPlan, Math.floor(capPool / buyCost)); // 0 = cannot afford even 1 unit
-		const sellQtyPlan = heldHubQty > 0 ? heldHubQty : 0; // units in hangar here you can list now
+		const sellQtyPlan = heldHubQty > 0 ? heldHubQty : 0; // units here you can sell
 		const row = {
 			typeId: tid,
 			name,
@@ -2041,6 +2150,7 @@ function buildRows(byType, hist) {
 			myBuyOrders,
 			mySellOrders,
 			heldHubQty,
+			corpDeliveryQty,
 			buyPriceForMe,
 			sellPriceForMe,
 			buyTargetExMe,
@@ -2467,10 +2577,11 @@ function buildActions(r) {
 		}
 	}
 
-	// Sell stock already in the hangar: only when you have no sell order
-	// open for this item. If an order is open, it already sells the item;
-	// extra hangar units join it only when the game asks for more.
-	// A new sell order also needs a free slot.
+	// Sell stock already held here (yours, the corp hangar, or corp
+	// deliveries): only when you have no sell order open for this item.
+	// If an order is open, it already sells the item; extra held units
+	// join it only when the game asks for more. A new sell order also
+	// needs a free slot.
 	if (r.heldHubQty > 0 && !r.mySellOrders.length && sellSlotOk) {
 		const netUnit = r.sellPriceForMe * (1 - r.fees.salesTax - r.fees.broker);
 		// Units whose broker fee the wallet can pay now, also held down by
@@ -2489,8 +2600,6 @@ function buildActions(r) {
 			});
 		}
 	}
-
-	// Your sell orders: reprice only if beaten.
 	for (const o of r.mySellOrders) {
 		if (
 			r.sellTargetExMe != null &&
@@ -2646,6 +2755,10 @@ function renderTable() {
 					fmtNum(r.mySellOrders.reduce((s, o) => s + o.volume_remain, 0)),
 			);
 		if (r.heldHubQty > 0) myNote.push("in hangar ×" + fmtNum(r.heldHubQty));
+		if (r.corpDeliveryQty > 0)
+			myNote.push(
+				"in corp deliveries ×" + fmtNum(r.corpDeliveryQty),
+			);
 		sub.textContent = myNote.join(" · ");
 		item.appendChild(sub);
 		tr.appendChild(item);
@@ -2653,14 +2766,15 @@ function renderTable() {
 		const actTd = el("td", "doaction");
 		const actBox = el("div", "actsteps");
 		actsSteps.forEach((a) => {
+			const isStatic = a.kind === "wait";
 			const line = el(
-				a.kind === "wait" ? "div" : "button",
+				isStatic ? "div" : "button",
 				"actstep " + a.kind,
 			);
-			if (a.kind !== "wait") line.type = "button";
+			if (!isStatic) line.type = "button";
 			const short = actionShort(a);
 			line.title =
-				a.kind === "wait"
+				isStatic
 					? a.text
 					: a.text +
 						" — Copy " +
@@ -2669,7 +2783,7 @@ function renderTable() {
 						r.name +
 						" in your in-game market window";
 			line.setAttribute("aria-label", line.title);
-			if (a.kind !== "wait") line.onclick = () => onActionClick(r, a);
+			if (!isStatic) line.onclick = () => onActionClick(r, a);
 			const verb = el(
 				"span",
 				"actverb " + a.kind,
@@ -2877,6 +2991,7 @@ function showDetail(r) {
 		.filter((t) => t.type_id === r.typeId && !t.is_buy)
 		.slice(0, 5);
 	const custody = state.assets.filter((a) => a.type_id === r.typeId);
+	const corpCustody = (state.corpAssets || []).filter((a) => a.type_id === r.typeId);
 	const buyCostUnit = r.buyBid * (1 + fees.broker);
 	const sellFeesUnit = r.sellAsk * (fees.salesTax + fees.broker);
 	const relistCost = (amt) =>
@@ -2919,6 +3034,14 @@ function showDetail(r) {
 						.map(
 							(a) =>
 								`<li>You hold ×${fmtNum(a.quantity)} at location ${a.location_id}${a.location_id === state.hubId ? " (this hub)" : ""}${a.is_singleton ? " (packaged/singleton)" : ""}</li>`,
+						)
+						.join("")
+				: "") +
+			(corpCustody.length
+				? corpCustody
+						.map(
+							(a) =>
+								`<li>Corporation holds ×${fmtNum(a.quantity)} at location ${a.location_id}${a.location_id === state.hubId ? " (this hub)" : ""}${a.location_flag === "CorpDeliveries" ? " (in corporation deliveries)" : ""}${a.location_flag ? " (" + esc(a.location_flag) + ")" : ""}${a.is_singleton ? " (packaged/singleton)" : ""}</li>`,
 						)
 						.join("")
 				: "") +
@@ -3114,6 +3237,7 @@ function bind() {
 				[
 					...state.openOrders.map((o) => o.type_id),
 					...state.assets.map((a) => a.type_id),
+				...(state.corpAssets || []).map((a) => a.type_id),
 					state.hubId,
 				],
 				(done, total) =>
@@ -3177,6 +3301,7 @@ async function restoreSession() {
 			[
 				...state.openOrders.map((o) => o.type_id),
 				...state.assets.map((a) => a.type_id),
+				...(state.corpAssets || []).map((a) => a.type_id),
 				state.hubId,
 			],
 			(done, total) =>
