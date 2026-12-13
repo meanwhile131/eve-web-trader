@@ -1,105 +1,162 @@
 <!doctype html>
 <html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Station Trading Advisor — EVE Online optimal actions</title>
-<meta name="description" content="EVE Online station trading advisor.">
-<link rel="stylesheet" href="styles.css">
-</head>
-<body>
-<header class="topbar">
-  <div class="wrap topbar-in">
-    <div>
-      <h1>Station Trading <span>Advisor</span></h1>
-    </div>
-    <div class="charbox" id="charBox" hidden>
-      <img id="charPortrait" alt="" width="48" height="48">
-      <div>
-        <strong id="charName">—</strong>
-        <div class="muted small" id="charMeta">—</div>
-      </div>
-      <button type="button" id="forgetBtn" class="btn ghost">Forget token</button>
-    </div>
-  </div>
-</header>
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>Station Trading Advisor — EVE Online optimal actions</title>
+		<meta name="description" content="EVE Online station trading advisor." />
+		<link rel="stylesheet" href="styles.css" />
+	</head>
+	<body>
+		<header class="topbar">
+			<div class="wrap topbar-in">
+				<div>
+					<h1>Station Trading <span>Advisor</span></h1>
+				</div>
+				<div class="charbox" id="charBox" hidden>
+					<img id="charPortrait" alt="" width="48" height="48" />
+					<div>
+						<strong id="charName">—</strong>
+						<div class="muted small" id="charMeta">—</div>
+					</div>
+					<button type="button" id="forgetBtn" class="btn ghost">
+						Forget token
+					</button>
+				</div>
+			</div>
+		</header>
 
-<main class="wrap">
-  <!-- ===================== token panel ===================== -->
-  <section class="card" aria-labelledby="ssoH">
-    <h2 id="ssoH">1 · Connect</h2>
-    <form id="tokenForm" autocomplete="off">
-      <div class="grid2">
-        <label class="field grow">
-          <span>Token</span>
-          <span class="pw">
-            <input id="refreshToken" type="password" spellcheck="false" autocomplete="off"
-                   placeholder="Refresh token…">
-            <button type="button" class="btn mini ghost" data-show="refreshToken">Show</button>
-          </span>
-        </label>
-        <label class="field">
-          <span>Client ID</span>
-          <input id="clientId" type="text" spellcheck="false" value="" placeholder="Client ID" autocomplete="off" required>
-        </label>
-      </div>
-      <div class="row wrapgap">
-        <button type="submit" class="btn primary" id="connectBtn">Connect</button>
-        <span class="pill ok" id="scopesPill" hidden>scopes: —</span>
-        <span class="pill" id="feePill" hidden>fees: —</span>
-        <span class="pill" id="slotPill" hidden>order slots: —</span>
-        <span class="pill warn" id="tokenPill" hidden>token expires: —</span>
-      </div>
-      <p id="tokenMsg" class="msg" role="status"></p>
-    </form>
-  </section>
+		<main class="wrap">
+			<!-- ===================== token panel ===================== -->
+			<section class="card" aria-labelledby="ssoH">
+				<h2 id="ssoH">1 · Connect</h2>
+				<form id="tokenForm" autocomplete="off">
+					<div class="grid2">
+						<label class="field grow">
+							<span>Token</span>
+							<span class="pw">
+								<input
+									id="refreshToken"
+									type="password"
+									spellcheck="false"
+									autocomplete="off"
+									placeholder="Refresh token…"
+								/>
+								<button
+									type="button"
+									class="btn mini ghost"
+									data-show="refreshToken"
+								>
+									Show
+								</button>
+							</span>
+						</label>
+						<label class="field">
+							<span>Client ID</span>
+							<input
+								id="clientId"
+								type="text"
+								spellcheck="false"
+								value=""
+								placeholder="Client ID"
+								autocomplete="off"
+								required
+							/>
+						</label>
+					</div>
+					<div class="row wrapgap">
+						<button type="submit" class="btn primary" id="connectBtn">
+							Connect
+						</button>
+						<span class="pill ok" id="scopesPill" hidden>scopes: —</span>
+						<span class="pill" id="feePill" hidden>fees: —</span>
+						<span class="pill" id="slotPill" hidden>order slots: —</span>
+						<span class="pill warn" id="tokenPill" hidden
+							>token expires: —</span
+						>
+					</div>
+					<p id="tokenMsg" class="msg" role="status"></p>
+				</form>
+			</section>
 
-  <!-- ===================== actions ===================== -->
-  <section class="card" aria-labelledby="actH">
-    <h2 id="actH">Do this now: buy / sell / reprice <span class="muted small" id="actionsSub"></span></h2>
-    <div class="row wrapgap">
-      <span id="hubNameText" class="hubname">—</span>
-      <span id="locationText" class="muted"></span>
-    </div>
-    <div class="filters">
-      <div class="field grow" aria-live="polite">
-        <span>Items shown</span>
-        <span id="autoFilterText" class="muted"></span>
-      </div>
-      <label class="field"><span>Search item or type ID</span><input id="fSearch" type="search" spellcheck="false" placeholder="e.g. Tritanium, 34"></label>
-    </div>
-    <div class="row wrapgap">
-      <button type="button" class="btn" id="exportBtn" disabled>Export CSV</button>
-      <span class="pill" id="autoRefreshPill">auto-refresh: —</span>
-      <span class="muted small" id="statusLine"></span>
-    </div>
-    <progress id="progressBar" max="1" value="0" hidden></progress>
-    <p class="msg" id="progressText" role="status"></p>
-    <div class="tablewrap">
-      <table id="actionsTable">
-        <caption class="sr">Recommended station-trading actions per item. Sortable columns.</caption>
-        <thead><tr id="theadRow"></tr></thead>
-        <tbody id="actionsBody">
-          <tr><td colspan="3" class="empty">Not connected</td></tr>
-        </tbody>
-      </table>
-    </div>
-    <p class="muted small">Margin and ISK/day are after fees at your skills. Prices can lag ~5 min.</p>
-  </section>
+			<!-- ===================== actions ===================== -->
+			<section class="card" aria-labelledby="actH">
+				<h2 id="actH">
+					Do this now: buy / sell / reprice
+					<span class="muted small" id="actionsSub"></span>
+				</h2>
+				<div class="row wrapgap">
+					<span id="hubNameText" class="hubname">—</span>
+					<span id="locationText" class="muted"></span>
+				</div>
+				<div class="filters">
+					<div class="field grow" aria-live="polite">
+						<span>Items shown</span>
+						<span id="autoFilterText" class="muted"></span>
+					</div>
+					<label class="field"
+						><span>Search item or type ID</span
+						><input
+							id="fSearch"
+							type="search"
+							spellcheck="false"
+							placeholder="e.g. Tritanium, 34"
+					/></label>
+				</div>
+				<div class="row wrapgap">
+					<button type="button" class="btn" id="exportBtn" disabled>
+						Export CSV
+					</button>
+					<span class="pill" id="autoRefreshPill">auto-refresh: —</span>
+					<span class="muted small" id="statusLine"></span>
+				</div>
+				<progress id="progressBar" max="1" value="0" hidden></progress>
+				<p class="msg" id="progressText" role="status"></p>
+				<div class="tablewrap">
+					<table id="actionsTable">
+						<caption class="sr">
+							Recommended station-trading actions per item. Sortable columns.
+						</caption>
+						<thead>
+							<tr id="theadRow"></tr>
+						</thead>
+						<tbody id="actionsBody">
+							<tr>
+								<td colspan="3" class="empty">Not connected</td>
+							</tr>
+						</tbody>
+					</table>
+				</div>
+				<p class="muted small">
+					Margin and ISK/day are after fees at your skills. Prices can lag ~5
+					min.
+				</p>
+			</section>
 
-  <p class="muted small foot">Not affiliated with CCP Games.</p>
-</main>
+			<p class="muted small foot">Not affiliated with CCP Games.</p>
+		</main>
 
-<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-<dialog id="itemDialog" aria-labelledby="dlgH">
-  <div class="row between">
-    <h2 id="dlgH">Item detail</h2>
-    <form method="dialog"><button type="submit" class="btn mini ghost" aria-label="Close" autofocus>✕</button></form>
-  </div>
-  <div id="dlgBody"></div>
-</dialog>
+		<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+		<dialog id="itemDialog" aria-labelledby="dlgH">
+			<div class="row between">
+				<h2 id="dlgH">Item detail</h2>
+				<form method="dialog">
+					<button
+						type="submit"
+						class="btn mini ghost"
+						aria-label="Close"
+						autofocus
+					>
+						✕
+					</button>
+				</form>
+			</div>
+			<div id="dlgBody"></div>
+		</dialog>
 
-<noscript><p style="padding:1rem">This tool needs JavaScript.</p></noscript>
-<script src="app.js" defer></script>
-</body>
+		<noscript
+			><p style="padding: 1rem">This tool needs JavaScript.</p></noscript
+		>
+		<script src="app.js" defer></script>
+	</body>
 </html>
