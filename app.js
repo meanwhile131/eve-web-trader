@@ -40,7 +40,7 @@ const state = {
   locationId: 0, solarSystemId: 0, docked: null, locationError: "", hubIsCharacterLocation: false,
   rows: [], names: new Map(), nameCats: new Map(), types: new Map(), myTypes: new Set(), histCache: new Map(),
   byType: null, histMap: new Map(), marketKey: "",
-  analyzing: false, sortKey: "iskPerDay", sortDir: -1, autoFilters: null, capitalPlan: null,
+  analyzing: false, sortKey: "iskPerDay", sortDir: -1,
 };
 
 /* ---------- tiny DOM helpers ---------- */
@@ -152,6 +152,10 @@ function orderSlots() {
   return F.slotsBase + F.slotsTrade * skillLvl(SKILL.trade) + F.slotsRetail * skillLvl(SKILL.retail)
     + F.slotsWholesale * skillLvl(SKILL.wholesale) + F.slotsTycoon * skillLvl(SKILL.tycoon);
 }
+function freeOrderSlots() {
+  const total = orderSlots();
+  return total == null ? null : Math.max(0, total - state.openOrders.length);
+}
 /* CCP price tick: the grid keeps at most 4 significant figures (e.g. at
    ~1,000,000 ISK the tick is 1,000 ISK, but just below it is 100 ISK,
    so 999,900 is one tick under 1,000,000). Minimum tick is 0.01 ISK. */
@@ -242,16 +246,19 @@ async function structureInfo(structureId) {
    let the browser cache serve or revalidate the response. Only
    authenticated calls set If-None-Match, where Authorization has
    already made the request non-simple. */
-/* Which auto-refresh clock a response feeds. The character location
-   endpoint is cached by ESI for only 5 seconds; letting it drive the
-   timer reloaded ALL character data (order history, assets, wallet …)
-   every few seconds, forever. Location is therefore excluded: the hub
-   is re-read on the normal refresh cadence (the next endpoint to expire,
-   today the 60-second skills cache). */
+/* Which clock a response feeds (see dueAtByGroup). Location joins no
+   clock: ESI gives it a very short Expires, and where you are does not
+   change often. The location request still runs inside the character
+   load (loadCharacterData), so your hub is re-read whenever your data
+   refreshes at its own Expires time — just not every few seconds. */
 function kindOfPath(path) {
   if (path.includes("/location/")) return "other";
+  if (path.includes("/markets/") && path.includes("/history/")) return "history";
+  if (path.includes("/markets/") && path.includes("/orders/")) return "market";
+  if (path.includes("/universe/structures/")) return "structure";
+  if (path.startsWith("/corporations/")) return "corp";
   if (path.startsWith("/characters/")) return "char";
-  return (path.includes("/markets/") && path.includes("/orders/")) ? "market" : "other";
+  return "other";
 }
 async function esi(path, { auth = false, paginateAll = false } = {}) {
   const url = (p) => ESI + p + (p.includes("?") ? "&" : "?") + "compatibility_date=" + COMPAT;
@@ -314,7 +321,7 @@ async function parseBody(r, paginateAll, path, headers, fullUrl) {
     const sep = path.includes("?") ? "&" : "?";
     const pageData = await withRetry(async () => {
       const rr = await trackedFetch(ESI + path + sep + "page=" + p + "&compatibility_date=" + COMPAT, { headers }, esiLabel(path));
-      noteRateHeaders(rr); noteExpires(rr);
+      noteRateHeaders(rr); noteExpires(rr, kindOfPath(path));
       if (!rr.ok) throw await esiError(rr);
       return rr.json();
     }, { tries: 3, label: "Loading page " + p + " of your data" });
@@ -324,13 +331,11 @@ async function parseBody(r, paginateAll, path, headers, fullUrl) {
   if (fullUrl) esiCache.set(fullUrl, { etag: r.headers.get("ETag"), expiresAt: expiresOf(r), data: out });
   return out;
 }
-/* Header-driven auto-refresh. ESI sends an Expires header on every
-   response: the moment new data for that resource becomes available.
-   We schedule the next reload for the earliest Expires we see, never
-   before it, and revalidate with ETag/If-None-Match so unchanged data
-   costs a 304 instead of a full download. A Retry-After header (420)
-   pushes the timer out instead of hammering ESI. This replaces the old
-   manual "Reload my data" button. */
+/* Header-driven auto-refresh, one clock per kind of data (see
+   dueAtByGroup below). Loads revalidate with ETag/If-None-Match, so
+   unchanged data costs a 304 instead of a full download. A Retry-After
+   header (420) pushes that kind's next load out instead of hammering
+   ESI. This replaces the old manual "Reload my data" button. */
 const esiCache = new Map(); // url -> { etag, expiresAt, data }
 let slotDiagCache = null;
 const slotDiag = () => { // write slotDiag() in the console to see the slot inputs
@@ -339,8 +344,23 @@ const slotDiag = () => { // write slotDiag() in the console to see the slot inpu
     trade: lvl(SKILL.trade), retail: lvl(SKILL.retail), wholesale: lvl(SKILL.wholesale), tycoon: lvl(SKILL.tycoon),
     openOrders: state.openOrders.length };
 };
-let autoRefreshTimer = 0, nextRefreshAt = 0, nextCharAt = 0, nextMarketAt = 0, refreshInFlight = false, autoRefreshWanted = true;
-const CHEAP_POLL_MS = 3600000; // fallback for endpoints that send no usable Expires
+let autoRefreshTimer = 0, nextRefreshAt = 0, refreshInFlight = false, autoRefreshWanted = true;
+const CHEAP_POLL_MS = 3600000; // fallback for resources that send no usable Expires
+/* One clock per kind of data. ESI sends an Expires (or a Cache-Control
+   max-age) on every response: the moment new data for that resource
+   becomes available. We keep the earliest Expires seen per kind and
+   wake up at the earliest one. When a kind is due, only that kind
+   loads again (see refreshGroup). The load asks ESI for each of its
+   URLs; esi() serves still-fresh URLs from its cache with no request
+   and refetches only the stale ones, so every URL refreshes at its
+   own Expires time, even inside a group load. A response with no
+   usable Expires joins no clock. "other" joins none either: it is
+   for one-shot calls (opening a window in game) that hold no data.
+   Item names and SDE records are not clocked: a name for an ID and an
+   SDE record for a release never change, so there is no later data
+   to load. */
+const GROUP_LABEL = { char: "your data", corp: "corp wallet", structure: "hub structure", market: "market orders", history: "market history" };
+const dueAtByGroup = new Map(); // group -> earliest Expires (ms) among its resources
 function expiresOf(r) {
   const cc = r.headers.get("Cache-Control") || "";
   const m = cc.match(/max-age=(\d+)/i);
@@ -353,15 +373,25 @@ function noteExpires(r, kind) {
   noteExpiryAt(expiresOf(r), kind);
 }
 function noteExpiryAt(t, kind) {
-  if (t > 0 && (kind === "char" || kind === "market")) {
-    if (kind === "char" && (nextCharAt === 0 || t < nextCharAt)) nextCharAt = t;
-    if (kind === "market" && (nextMarketAt === 0 || t < nextMarketAt)) nextMarketAt = t;
+  if (t > 0 && kind && kind !== "other") {
+    const cur = dueAtByGroup.get(kind);
+    if (cur == null || t < cur) dueAtByGroup.set(kind, t);
+    updateRefreshPill();
+    scheduleAutoRefresh();
+    return;
   }
-  const due = [nextCharAt, nextMarketAt].filter((v) => v > 0);
-  nextRefreshAt = due.length ? Math.min(...due) : 0;
-  if (t > 0 && (kind === "char" || kind === "market")) scheduleAutoRefresh();
-  const pill = $("autoRefreshPill");
-  if (pill && nextRefreshAt) pill.textContent = "auto-refresh at " + new Date(nextRefreshAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) + (nextCharAt && nextCharAt <= nextMarketAt ? " (your data)" : " (market)");
+  updateRefreshPill();
+}
+function updateRefreshPill() {
+  const pill = $("autoRefreshPill"); if (!pill) return;
+  if (!dueAtByGroup.size) { nextRefreshAt = 0; pill.textContent = "auto-refresh: —"; return; }
+  let min = Infinity, groups = [];
+  for (const [g, t] of dueAtByGroup) {
+    if (t < min) { min = t; groups = [g]; }
+    else if (t === min) groups.push(g);
+  }
+  nextRefreshAt = min;
+  pill.textContent = "auto-refresh at " + new Date(min).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) + " (" + groups.map((g) => GROUP_LABEL[g] || g).join(", ") + ")";
 }
 function scheduleAutoRefresh() {
   clearTimeout(autoRefreshTimer);
@@ -369,42 +399,75 @@ function scheduleAutoRefresh() {
   const wait = nextRefreshAt ? Math.max(0, nextRefreshAt - Date.now()) : CHEAP_POLL_MS;
   autoRefreshTimer = setTimeout(autoRefreshTick, Math.min(wait, 2147483647));
 }
+/* Load one due kind of data. */
+async function refreshGroup(group) {
+  if (group === "char") {
+    await refreshAccess(); // renews only when the access token itself is due
+    const { hubChanged } = await loadCharacterData() || {};
+    await resolveNames([...state.openOrders.map((o) => o.type_id), ...state.assets.map((a) => a.type_id)], (done, total) => progress(total ? done / total : 1, `Item names: ${done}/${total}…`));
+    updateSessionUI();
+    if (hubChanged) { state.marketKey = ""; await analyze(); } // new hub: load its market now
+    else if (state.byType) applyFilters();
+    return;
+  }
+  if (group === "corp") {
+    if (!state.corpId) return;
+    await loadCorporationWallets(state.corpId);
+    updateSessionUI();
+    if (state.byType) applyFilters();
+    return;
+  }
+  if (group === "structure") {
+    if (!state.hubIsUpwell || !state.hubId) return;
+    const st = await structureInfo(state.hubId);
+    if (st.name) state.hubName = st.name;
+    updateHubUI();
+    return;
+  }
+  if (group === "market") { await analyze(); return; }
+  if (group === "history") { await refreshHistories(); return; }
+}
+/* Market history on its own: refetch the candidates' history at its
+   Expires time and rebuild the rows. analyze() is not used here (a
+   304 on region orders would stop it before it touched history). */
+async function refreshHistories() {
+  if (!state.regionId || !state.byType || state.analyzing) return; // analyze() loads history itself
+  const candIds = [...new Set([...prefilterCandidates(state.byType), ...heldTypeIds(state.byType)])];
+  if (!candIds.length) return;
+  const hist = await fetchHistory(state.regionId, candIds, (done, total) => progress(total ? done / total : 1, "Market history: " + done + "/" + total + "…"));
+  for (const [tid, h] of hist) state.histMap.set(tid, h);
+  state.rows = buildRows(state.byType, state.histMap);
+  renderTable();
+  $("exportBtn").disabled = !state.rows.length;
+}
 async function autoRefreshTick() {
-  if (!autoRefreshWanted || refreshInFlight || document.hidden) { scheduleAutoRefresh(); return; }
+  if (!autoRefreshWanted) return;
+  if (refreshInFlight) { scheduleAutoRefresh(); return; }
+  // Hidden tab: wait. The visibilitychange handler runs this at once
+  // when the tab is seen again, if anything is due by then.
+  if (document.hidden) { autoRefreshTimer = setTimeout(autoRefreshTick, 60000); return; }
   refreshInFlight = true;
   try {
     const now = Date.now();
-    const charDue = state.hasAuth && nextCharAt > 0 && now >= nextCharAt;
-    const marketDue = nextMarketAt > 0 && now >= nextMarketAt;
-    if (!charDue && !marketDue) { scheduleAutoRefresh(); return; }
-    if (charDue) {
-      nextCharAt = 0;
-      await refreshAccess(); // renews only when the access token itself is due
-      const { hubChanged } = await loadCharacterData() || {};
-      await resolveNames([...state.openOrders.map((o) => o.type_id), ...state.assets.map((a) => a.type_id)], (done, total) => progress(total ? done / total : 1, `Item names: ${done}/${total}…`));
-      updateSessionUI();
-      if (hubChanged) { state.marketKey = ""; } // new hub: force a fresh market load below
-      // No new Expires seen (everything answered from cache): do not
-      // invent a 60s clock — that looped forever. The times already
-      // stored with each cached response become the next due times
-      // (noteExpiryAt), so nothing is scheduled here.
-      if (state.byType) applyFilters();
+    const due = [];
+    for (const [g, t] of dueAtByGroup) if (now >= t) due.push(g);
+    if (!due.length) return;
+    // Clear first: each load re-registers its kind from the Expires it
+    // gets back, or from the cache entry that is still fresh.
+    for (const g of due) dueAtByGroup.delete(g);
+    updateRefreshPill();
+    for (const g of ["char", "corp", "structure", "market", "history"].filter((x) => due.includes(x))) {
+      try { await refreshGroup(g); }
+      catch (e) {
+        const waitSec = e && e.retryAfter ? e.retryAfter : 60;
+        dueAtByGroup.set(g, Date.now() + Math.max(waitSec * 1000, 60000));
+        toast("Auto-refresh failed for " + (GROUP_LABEL[g] || g) + " (" + (e.message || e.status || "error") + "); will retry at the next header time.", 8000);
+      }
+      updateRefreshPill();
     }
-    if (marketDue) {
-      // analyze() revalidates the big region-orders fetch with its ETag; a 304
-      // there makes it stop early and keep the rows already on screen.
-      nextMarketAt = 0;
-      await analyze();
-      // No fall-back clock here either (see the char branch above).
-    }
-    const due = [nextCharAt, nextMarketAt].filter((v) => v > 0);
-    nextRefreshAt = due.length ? Math.min(...due) : 0;
-  } catch (e) {
-    const wait = (e && e.retryAfter ? e.retryAfter * 1000 : 0);
-    nextRefreshAt = Date.now() + Math.max(wait, 60000); // genuine failure: back off, then retry
-    toast("Auto-refresh failed (" + (e.message || e.status || "error") + "); will retry at the next header time.", 8000);
   } finally {
     refreshInFlight = false;
+    updateRefreshPill();
     scheduleAutoRefresh();
   }
 }
@@ -763,14 +826,15 @@ function updateSessionUI() {
   $("forgetBtn").hidden = false;
 }
 function forgetSession() {
-  clearTimeout(autoRefreshTimer); nextRefreshAt = 0; nextCharAt = 0; nextMarketAt = 0; esiCache.clear(); rateBuckets.clear();
+  clearTimeout(autoRefreshTimer); dueAtByGroup.clear(); nextRefreshAt = 0; esiCache.clear(); rateBuckets.clear();
   charDataLoaded = false; marketDataLoaded = false;
   const pill = $("autoRefreshPill"); if (pill) pill.textContent = "auto-refresh: —";
+  renderListInfo(0);
   state.accessToken = state.refreshToken = null;
   state.hasAuth = false; state.wallet = null; state.corpId = 0; state.corpName = ""; state.corpWallets = null; state.openOrders = []; state.orderHistory = [];
   state.assets = []; state.transactions = []; state.skills = {}; state.myTypes = new Set();
   state.nameCats.clear(); state.factionByCorp = null; state.hubOwnerCorp = null;
-  state.byType = null; state.histMap.clear(); state.marketKey = ""; state.rows = []; state.capitalPlan = null;
+  state.byType = null; state.histMap.clear(); state.marketKey = ""; state.rows = [];
   state.hubId = 0; state.regionId = 0; state.hubName = ""; state.locationId = 0; state.solarSystemId = 0; state.docked = null; state.locationError = ""; state.hubIsCharacterLocation = false; updateHubUI();
   try { localStorage.removeItem(LS_KEY); } catch { /* */ }
   $("refreshToken").value = "";
@@ -814,13 +878,13 @@ async function typeInfo(typeId) {
 }
 
 /* ---------- market analysis ---------- */
-async function fetchRegionOrders(regionId, onProgress) {
+async function fetchRegionOrders(regionId, onProgress, forceFresh = false) {
   const path = `/markets/${regionId}/orders/`;
   // header-aware pagination (esi() hides headers for single pages, so do it explicitly here)
   const headers = {}; // see esi(): no custom headers, so no preflight
   const p1Url = `${ESI}${path}?page=1&compatibility_date=${COMPAT}`;
   const p1Cache = esiCache.get(p1Url);
-  if (p1Cache && p1Cache.etag) headers["If-None-Match"] = p1Cache.etag;
+  if (!forceFresh && p1Cache && p1Cache.etag) headers["If-None-Match"] = p1Cache.etag; // forceFresh: new hub, a 304 would keep the old hub's rows
   // A 504 here is common (the route is huge and ESI-cache-bound) and is
   // transient: retry page 1 (4x) and each later page (3x) with backoff, and
   // keep concurrency low so we do not pile requests onto a slow cache.
@@ -876,81 +940,38 @@ function histStats(h) {
   const refMedian = medianOf((last90.length ? last90 : rows).map((d) => d.average));
   return { volDay: vol30 / 30, avgDay: vw30 != null ? vw30 : refMedian, refMedian };
 }
-function hideExtremesOn() { return true; } // automatic: extreme spreads are always hidden
-/* Extreme = lowest sell is >3x the best buy AND far from prices that
-   actually traded recently (median daily average, last 90 days). One odd
-   sell order (Strange Matter Component Z-167: a single 1,000,000,000 ISK
-   sell vs a 100,000 ISK buy and ~50,000 ISK trades) must not present as a
-   ~900M ISK/unit profit. A wide spread where both prices sit near the
-   traded median is kept. */
+/* A wide spread is information, not a reason to hide a row. Flag it in
+   the table, but keep the row. Extreme = lowest sell is >3x the best buy
+   AND far from prices that actually traded recently (median daily
+   average, last 90 days). One odd sell order (Strange Matter Component
+   Z-167: a single 1,000,000,000 ISK sell vs a 100,000 ISK buy and
+   ~50,000 ISK trades) would present as a ~900M ISK/unit profit, so the
+   row gets a "wide spread" badge instead of being cut. */
 function isExtremeSpread(buyBid, sellAsk, refMedian) {
   if (!(buyBid > 0) || !(sellAsk > 0)) return false;
   if (sellAsk / buyBid <= 3) return false;
   if (refMedian && sellAsk <= 3 * refMedian && buyBid >= refMedian / 3) return false;
   return true;
 }
-/* Automatic filters: picked from the user's own fees, wallet and free
-   order slots, so nobody has to guess good numbers. The margin floor
-   grows with the round-trip fee load (half of broker + sales tax, at
-   least 2%): at untrained fees that is ~5%, with good skills ~2%.
-   The list is then capped at the number of free order slots (a flip
-   starts with one buy order now; its sell order later reuses that
-   slot after the buy fills, so one free slot starts one flip), at
-   most 40 rows, keeping the highest
-   ISK/day candidates. The ISK/day floor is dropped to that group's
-   lowest value to cap the list; the margin floor stays at the fee
-   floor above and is never raised to the group's lowest margin (that
-   could read 100%+ when the top group happens to have wide margins,
-   and would hide good flips with a normal margin). Profitable-only and hiding extreme spreads are
-   always on, and capital per item never exceeds trading capital. */
-function autoMarginFloor(fees) {
-  return Math.max(0.02, 0.5 * (fees.broker + fees.salesTax));
-}
-function renderAutoFilters(picked) {
+/* No margin, volume, ISK/day, spread or capital cut is made. Every item
+   with an action you can do now is listed, best action first (the
+   default sort is ISK/day, highest first) — except for your free order
+   slots: only as many new buy/sell orders are suggested as you have
+   free slots (see applySlotBudget). Reprice and cancel steps need no
+   new slot, so they are always shown. */
+function renderListInfo(count) {
   const t = $("autoFilterText");
   if (!t) return;
-  if (!picked) { t.textContent = ""; return; }
-  t.textContent = picked.target + " of " + picked.total + " items · margin ≥ " + fmtPct(picked.margin, 1) + " · volume ≥ " + fmtNum(Math.round(picked.vol)) + "/day · ≥ " + fmtIsk(picked.iskDay) + "/day";
-}
-function pickAutoFilters(cands, fees, capPool) {
-  const slots = orderSlots();
-  const knownSlots = state.hasAuth && slots != null;
-  const freeSlots = knownSlots ? Math.max(0, slots - state.openOrders.length) : 10;
-  // One free slot starts one flip (buy now, sell later reuses the slot),
-  // so the cap is the slot count itself when slots are known. The old
-  // "2 per slot, at least 10 rows" browsing cap suggested starting more
-  // flips than there are slots. Unknown slots (no sign-in) keep a
-  // 10-row browsing list.
-  const target = Math.min(40, knownSlots ? freeSlots : 10);
-  const floor = autoMarginFloor(fees);
-  const sanePool = cands.filter((r) => r.margin >= floor);
-  const pool = sanePool.length ? sanePool : cands;
-  // If nothing clears the fee-based floor, fall back to the best margin
-  // available instead of showing an empty list. All candidates are
-  // already profitable after fees, so the best of them is still a flip.
-  const effFloor = sanePool.length ? floor : (pool.length ? Math.min(...pool.map((r) => r.margin)) : floor);
-  const picked = { margin: effFloor, vol: 0, iskDay: 0, cap: capPool || 0, target: Math.min(target, pool.length), total: pool.length };
-  if (target > 0 && pool.length > target) {
-    const top = [...pool].sort((a, b) => b.iskPerDay - a.iskPerDay).slice(0, target);
-    // Margin stays at the fee floor (effFloor). Raising it to the top
-    // group's lowest margin can produce absurd floors (100%+) when
-    // those items happen to have wide margins, and hides solid flips
-    // with a normal margin. The ISK/day floor below already caps the
-    // list at about the top group.
-    picked.vol = Math.floor(Math.min(...top.map((r) => r.volDay)));
-    picked.iskDay = Math.floor(Math.min(...top.map((r) => r.iskPerDay)) / 1000) * 1000;
-  }
-  state.autoFilters = picked;
-  renderAutoFilters(picked);
-  return picked;
+  if (!count) { t.textContent = ""; return; }
+  const free = freeOrderSlots();
+  const slotText = free == null ? "" : ` New orders use your ${free} free slot${free === 1 ? "" : "s"}, best ISK/day first.`;
+  t.textContent = `All ${count} item(s) with an action you can do now within your free slots and your wallet. Default order: best ISK/day first.${slotText}`;
 }
 function prefilterCandidates(byType) {
   const fees = feesFor(state.hubIsUpwell);
-  const fMarginMin = autoMarginFloor(fees);
-  const profitableOnlyX = true; // automatic: only flips that pay after your fees
-  const capPoolX = state.hasAuth ? tradingCapital() : 0;
   const qX = ($("fSearch")?.value || "").toLowerCase();
-  const myOpen = new Set(state.openOrders.map((o) => o.type_id));
+  const myHubTypes = new Set(state.openOrders.filter((o) => o.location_id === state.hubId).map((o) => o.type_id));
+  const heldHubTypes = new Set(state.assets.filter((a) => a.location_id === state.hubId).map((a) => a.type_id));
   const cand = [];
   for (const [tid, book] of byType) {
     const name = state.names.get(tid) || ("Type " + tid);
@@ -960,18 +981,19 @@ function prefilterCandidates(byType) {
     const buyBid = overbid(bestBuy), sellAsk = undercut(bestSell);
     const buyCost = buyBid * (1 + fees.broker);
     const profitUnit = sellAsk * (1 - fees.salesTax - fees.broker) - buyCost;
-    if (profitableOnlyX && profitUnit <= 0) continue;
-    const margin = buyBid > 0 ? profitUnit / buyCost : 0;
-    if (margin < fMarginMin) continue;
-    const ref0 = state.histMap.has(tid) ? histStats(state.histMap.get(tid)).refMedian : null;
-    if (hideExtremesOn() && isExtremeSpread(buyBid, sellAsk, ref0)) continue;
-    // Automatic: items already on your orders and items you hold stay in
-    // the pool. Their reprice/sell steps are useful actions, and the
-    // ISK/day ranking decides what is shown.
-    if (capPoolX > 0 && buyCost > capPoolX) continue; // cannot afford even 1 unit now (no buy you can perform)
-    cand.push({ tid, profitUnit });
+    const mineOrHeld = myHubTypes.has(tid) || heldHubTypes.has(tid);
+    // Not a profit test: a row you hold or have an order on can still have
+    // a sell, reprice or cancel action even when the fresh-buy flip does
+    // not pay. Only a row with neither a paying flip nor your own
+    // stock/order here can have no action at all, so only that one is
+    // left out of the (expensive) history fetch. buildRows still decides
+    // with buildActions() whether a row is shown.
+    if (profitUnit <= 0 && !mineOrHeld) continue;
+    cand.push({ tid, profitUnit, prio: mineOrHeld ? 1 : 0 });
   }
-  cand.sort((a, b) => b.profitUnit - a.profitUnit);
+  // History is fetched best-first, so if ESI rate limits stop the fetch
+  // early, the strongest candidates are the ones already ranked.
+  cand.sort((a, b) => (b.prio - a.prio) || (b.profitUnit - a.profitUnit));
   return cand.map((c) => c.tid);
 }
 /* Market-history validity. Primary source is ESI's own Expires /
@@ -989,7 +1011,6 @@ function nextHistoryExpiry() {
   return d.getTime();
 }
 async function fetchHistory(regionId, typeIds, onProgress) {
-  const MAX_HIST = 300;
   const CONC = burstConcurrency(4, "market"); // burst only before market data first loads; refreshes go one by one
   const out = new Map(), todo = [];
   const now = Date.now();
@@ -997,13 +1018,12 @@ async function fetchHistory(regionId, typeIds, onProgress) {
     const c = state.histCache.get(tid);
     const fromMap = state.histMap.get(tid);
     if (c && c.regionId === regionId && now < c.until) out.set(tid, c.data);
-    else if (fromMap && fromMap.length) out.set(tid, fromMap); // fetched this session (histMap is cleared when hub/region changes)
+    else if (fromMap && fromMap.length && !(c && c.regionId === regionId)) out.set(tid, fromMap); // no expiry record: keep this session's data. An expired record falls through and refetches
     else if (!todo.includes(tid)) todo.push(tid);
   }
   let done = 0, limited = false;
-  const total = Math.min(todo.length, MAX_HIST);
-  if (todo.length > MAX_HIST) toast('History: fetching first ' + MAX_HIST + ' of ' + todo.length + ' candidates (highest profit/unit first) to stay under ESI limits. Tighten filters to cover more.', 9000);
-  const queue = todo.slice(0, MAX_HIST);
+  const total = todo.length;
+  const queue = todo; // every candidate, best first; the rate-limit guard below stops the fetch if ESI says slow down
   await mapLimit(queue, CONC, async (tid) => {
     if (limited) return;
     if (Date.now() < esiLimitedUntil || lowOnTokens()) { limited = true; return; }
@@ -1040,7 +1060,8 @@ async function analyze() {
       return;
     }
     const key = state.hubId + ":" + state.regionId;
-    if (state.marketKey !== key) { state.byType = null; state.histMap.clear(); state.marketKey = key; }
+    const freshHub = state.marketKey !== key; // first load, or the hub (or region) changed since the last market load
+    if (freshHub) { state.byType = null; state.histMap.clear(); state.marketKey = key; }
     progress(0.02, "Resolving hub station…");
     await resolveNames([state.hubId], (done, total) =>
       progress(total ? done / total : 1, `Item names: ${done}/${total}…`));
@@ -1062,7 +1083,7 @@ async function analyze() {
     }
     progress(0.05, `Loading region orders for ${state.hubName || state.hubId}… (this is the big one)`);
     const orders = await fetchRegionOrders(state.regionId, (done, total) =>
-      progress(0.05 + 0.55 * (done / total), `Region orders: page ${done}/${total}…`));
+      progress(0.05 + 0.55 * (done / total), `Region orders: page ${done}/${total}…`), freshHub);
     if (orders === null) { // ETag revalidation: 304, nothing changed
       progress(null);
       setStatus(`Data unchanged since last load (ESI 304). Next auto-refresh follows the Expires header.`, "ok");
@@ -1107,12 +1128,12 @@ async function analyze() {
       // Keep the last good table up; do not blank the screen for one timeout.
       setStatus("ESI timed out — showing your last results. It will retry by itself.", "err");
       toast("ESI timed out (504). Your last results stay on screen; retrying shortly.", 8000);
-      nextMarketAt = Date.now() + 30000;
+      noteExpiryAt(Date.now() + 30000, "market");
       scheduleAutoRefresh();
     } else if (transient) {
       setStatus("ESI timed out — no results yet. It will retry by itself in 30 seconds.", "err");
       toast("ESI timed out (504) before any results loaded. Retrying in 30 seconds.", 8000);
-      nextMarketAt = Date.now() + 30000;
+      noteExpiryAt(Date.now() + 30000, "market");
       scheduleAutoRefresh();
     } else {
       setStatus("Analysis failed: " + e.message, "err");
@@ -1122,9 +1143,10 @@ async function analyze() {
     state.analyzing = false;
   }
 }
-/* Rebuild the table from already-loaded market data, so a filter change
-   shows at once with no re-download. Only history for newly matching
-   items (not fetched yet) is requested, then the table rebuilds again. */
+/* Rebuild the table from already-loaded market data, so a search
+   change shows at once with no re-download. Only history for newly
+   matching items (not fetched yet) is requested, then the table
+   rebuilds again. */
 let histFetchSeq = 0;
 async function applyFilters() {
   if (!state.byType) { scheduleAnalyze(); return; }
@@ -1183,7 +1205,7 @@ function bestOf(list, buy) {
   return buy ? Math.max(...list.map((o) => o.price)) : Math.min(...list.map((o) => o.price));
 }
 function buildRows(byType, hist) {
-  if (!state.hasAuth || state.docked !== true) { renderAutoFilters(null); return []; } // no connected character docked here: no action you can perform
+  if (!state.hasAuth || state.docked !== true) return []; // no connected character docked here: no action you can perform
   const fees = feesFor(state.hubIsUpwell);
   const capPool = state.hasAuth ? tradingCapital() : 0;
   const q = ($("fSearch")?.value || "").toLowerCase();
@@ -1243,113 +1265,27 @@ function buildRows(byType, hist) {
       fees, book, hist: h,
       myBuyOrders, mySellOrders, heldHubQty, buyPriceForMe, sellPriceForMe,
       buyTargetExMe, sellTargetExMe, buyQtyPlan, sellQtyPlan,
-      bestBuyExMe, bestSellExMe, sellOnly: false,
+      bestBuyExMe, bestSellExMe, wideSpread: false,
       iskPerDay: profitUnit * volDay,
       actionText: "", // filled just below, once the row exists
     };
     row.actionText = buildActions(row).map((a) => `${a.text}`).join(" Then: ");
-    const sellOnly = heldHubQty > 0 && !belowAvg(row, row.sellPriceForMe); // sell stock here, even if the flip does not pay
-    row.sellOnly = sellOnly;
-    if (!sellOnly) {
-      if (profitUnit <= 0) continue; // automatic: profitable after your fees only
-      if (hideExtremesOn() && isExtremeSpread(buyBid, sellAsk, hs.refMedian)) continue;
-      if (capPool > 0 && capital > capPool && !mine) continue; // automatic: capital per item within your trading capital
-    }
-    if (!buildActions(row).length) continue; // only show actions you can actually perform now
+    row.wideSpread = isExtremeSpread(buyBid, sellAsk, hs.refMedian); // flagged, not hidden
+    // No margin floor, no spread cut, no capital-per-item cut: a row is
+    // dropped only when buildActions() finds no step you can do now for
+    // it (a buy must pay after your fees and be affordable for 1 unit,
+    // a sell needs stock here, a reprice/cancel needs your own order).
+    if (!buildActions(row).length) continue; // only actions you can actually perform now
     rows.push(row);
   }
-  const picked = pickAutoFilters(rows, fees, capPool);
-  const kept = rows.filter((r) => r.sellOnly || (r.margin >= picked.margin && r.volDay >= picked.vol && r.iskPerDay >= picked.iskDay));
-  rows.length = 0; rows.push(...kept);
-  applyCapitalBudget(rows, capPool); // fund the buys from one wallet, best ISK/day first
-  applySlotBudget(rows); // hand out the free order slots, best ISK/day first
-  picked.knownCap = state.capitalPlan ? state.capitalPlan.known : false;
-  picked.target = rows.length;
-  picked.spent = picked.knownCap ? state.capitalPlan.used : null;
-  renderAutoFilters(picked);
+  applySlotBudget(rows); // new orders only up to your free slots, best first
+  applyCapitalBudget(rows); // steps only up to your wallet balance, best first
   rows.sort((a, b) => {
     const av = a[state.sortKey], bv = b[state.sortKey];
-    return (av < bv ? -1 : av > bv ? 1 : 0) * (state.sortDir === 1 ? 1 : -1);
+    return ((av < bv ? -1 : av > bv ? 1 : 0) * (state.sortDir === 1 ? 1 : -1)) || (b.iskPerDay - a.iskPerDay);
   });
+  renderListInfo(rows.length);
   return rows;
-}
-/* Spend the wallet once, across all rows, best ISK/day first. Before this,
-   every row was capped on its own against the full wallet, so the suggested
-   buys together cost many times what you have. A fresh buy is cut to what
-   the remaining wallet covers (0 drops the step, and the row if nothing
-   else remains); a reprice-up of your own buy reserves its extra escrow or
-   is blocked. Sell/cancel steps need no new ISK and are never cut.
-   Unknown wallet (capPool <= 0) keeps the old per-row behaviour. */
-function applyCapitalBudget(rows, capPool) {
-  for (const r of rows) r.repriceBuyBlocked = null;
-  // A known wallet of 0 is a real budget (no buys at all); only a missing
-  // wallet (no wallet scope and no corp wallets) means "unknown".
-  const known = state.wallet != null || corpWalletTotal() != null;
-  if (!known) { state.capitalPlan = { used: 0, cap: 0, known: false }; return; }
-  const stepsOf = new Map(rows.map((r) => [r, buildActions(r)]));
-  let remaining = capPool;
-  const byValue = [...rows].sort((a, b) => b.iskPerDay - a.iskPerDay);
-  for (const r of byValue) {
-    let spendStep = false;
-    for (const a of stepsOf.get(r)) {
-      if (a.kind === "buy") {
-        spendStep = true;
-        const unitCost = a.price * (1 + r.fees.broker);
-        if (unitCost > 0) {
-          const affordable = Math.floor(remaining / unitCost);
-          if (affordable < r.buyQtyPlan) r.buyQtyPlan = Math.max(0, affordable);
-          remaining -= r.buyQtyPlan * unitCost;
-          r.capital = r.buyQtyPlan * unitCost; // Capital column/CSV now shows the funded plan
-        }
-      } else if (a.kind === "reprice-buy") {
-        spendStep = true;
-        const extra = a.qty * (a.price - a.from) * (1 + r.fees.broker);
-        if (extra > 0) {
-          if (extra <= remaining) remaining -= extra;
-          else (r.repriceBuyBlocked = r.repriceBuyBlocked || new Set()).add(a.orderId);
-        }
-      }
-    }
-    if (!spendStep) r.capital = 0; // sell/cancel only: needs no new ISK
-  }
-  state.capitalPlan = { used: capPool - remaining, cap: capPool, known: true };
-  // Regenerate texts with the funded quantities; drop rows left with no step.
-  for (let i = rows.length - 1; i >= 0; i--) {
-    const r = rows[i];
-    r.actionText = buildActions(r).map((a) => a.text).join(" Then: ");
-    if (!r.actionText) rows.splice(i, 1);
-  }
-}
-/* Spend the free order slots once, across all rows, best ISK/day first.
-   Before this, every row checked freeSlots > 0 on its own, so with 1 free
-   slot every row suggested a fresh buy (or a fresh sell of held stock),
-   together needing far more slots than exist. The filter floors above
-   leaked the same way: a floor rounded down from the top row lets many
-   other rows pass. A fresh buy and a fresh sell of held stock each need
-   one new slot (they never occur on the same row: a buy needs no stock
-   held here, a sell needs stock held here); reprice/cancel steps, and a
-   sell on top of an already-open sell order, need none and are never cut.
-   Rows past the free slots lose that step, and the row too if nothing
-   else remains — the same drop rule applyCapitalBudget uses for the
-   wallet. Unknown slots (no sign-in) keep the old per-row behaviour. */
-function applySlotBudget(rows) {
-  for (const r of rows) r.slotBlocked = false;
-  const slots = orderSlots();
-  if (!state.hasAuth || slots == null) return;
-  let remaining = Math.max(0, slots - state.openOrders.length);
-  const stepsOf = new Map(rows.map((r) => [r, buildActions(r)]));
-  const needsSlot = (r) => stepsOf.get(r).some((a) => a.kind === "buy" || (a.kind === "sell" && !r.mySellOrders.length));
-  const byValue = [...rows].sort((a, b) => b.iskPerDay - a.iskPerDay);
-  for (const r of byValue) {
-    if (!needsSlot(r)) continue;
-    if (remaining > 0) remaining--;
-    else r.slotBlocked = true;
-  }
-  for (let i = rows.length - 1; i >= 0; i--) {
-    const r = rows[i];
-    r.actionText = buildActions(r).map((a) => a.text).join(" Then: ");
-    if (!r.actionText) rows.splice(i, 1);
-  }
 }
 function trendOf(h) {
   if (!h || h.length < 14) return 0;
@@ -1377,20 +1313,104 @@ function samePrice(a, b) { return a != null && b != null && Math.abs(a - b) < 1e
    No history (avgDay null) means no guard: nothing is blocked. */
 function aboveAvg(r, price) { return r.avgDay != null && price > r.avgDay; }
 function belowAvg(r, price) { return r.avgDay != null && price < r.avgDay; }
+/* Cash a step needs from your wallet right now, before any sale money
+   comes back. A fresh buy locks the full price in escrow plus the
+   broker fee. A fresh sell pays the broker fee now. A buy reprice pays
+   the escrow top-up for the price rise plus the relist fee. A sell
+   reprice pays the relist fee. Cancel is free. */
+function relistFee(fees, totalValue) {
+  return Math.max(fees.brokerMinIsk, totalValue * fees.broker * (1 - fees.relistDiscount));
+}
+function actionUpfrontCost(r, a) {
+  const F = r.fees;
+  if (a.kind === "buy") return a.qty * a.price + Math.max(F.brokerMinIsk, a.qty * a.price * F.broker);
+  if (a.kind === "sell") return Math.max(F.brokerMinIsk, a.qty * a.price * F.broker);
+  if (a.kind === "reprice-buy") return Math.max(0, (a.price - a.from) * a.qty) + relistFee(F, a.qty * a.price);
+  if (a.kind === "reprice-sell") return relistFee(F, a.qty * a.price);
+  return 0; // cancel
+}
+function stepKey(a) { return a.kind + ":" + (a.orderId ?? ""); }
+/* Largest quantity (down from qty) whose fee fits the cash given. */
+function qtyWithinCash(r, kind, qty, price, cash) {
+  let q = qty;
+  while (q > 0 && actionUpfrontCost(r, { kind, qty: q, price }) > cash) q--;
+  return q;
+}
+/* Split your wallet over the steps, best ISK/day first — the same rule
+   as applySlotBudget. A buy or sell that does not fully fit shrinks to
+   the units that fit (0 drops the step). A reprice that does not fit
+   is dropped. Cancel steps are free and always stay. The result is
+   kept on the row (_buyQtyCap, _sellQtyCap, _unaffordSteps), so the
+   detail view and copy button show the same steps. */
+function applyCapitalBudget(rows) {
+  let remaining = tradingCapital();
+  const ordered = [...rows].sort((a, b) => (b.iskPerDay - a.iskPerDay) || (b.profitUnit - a.profitUnit));
+  for (const r of ordered) {
+    r._buyQtyCap = null; r._sellQtyCap = null; r._unaffordSteps = null;
+    const rawSteps = buildActions(r); // slot- and single-step-affordability checked; no shared wallet yet
+    const denied = new Set();
+    for (const a of rawSteps) {
+      if (a.kind === "buy") {
+        const q = qtyWithinCash(r, "buy", a.qty, a.price, remaining);
+        r._buyQtyCap = q;
+        if (q > 0) { remaining -= actionUpfrontCost(r, { kind: "buy", qty: q, price: a.price }); if (q !== a.qty) r.buyQtyPlan = q; }
+      } else if (a.kind === "sell") {
+        const q = qtyWithinCash(r, "sell", a.qty, a.price, remaining);
+        r._sellQtyCap = q;
+        if (q > 0) { remaining -= actionUpfrontCost(r, { kind: "sell", qty: q, price: a.price }); if (q !== a.qty) r.sellQtyPlan = q; }
+      } else if (a.kind !== "cancel") {
+        const cost = actionUpfrontCost(r, a);
+        if (cost <= remaining) remaining -= cost; else denied.add(stepKey(a));
+      }
+    }
+    if (denied.size) r._unaffordSteps = denied;
+    r.actionText = buildActions(r).map((a) => `${a.text}`).join(" Then: ");
+  }
+  for (let i = rows.length - 1; i >= 0; i--) if (!buildActions(rows[i]).length) rows.splice(i, 1);
+}
+/* A step needs a new order slot only if it opens a new order: a fresh
+   buy, or a sell of held stock with no sell order open yet for it.
+   Reprice and cancel steps reuse an order you already have. */
+function actionNeedsSlot(r, a) {
+  if (a.kind === "buy") return true;
+  if (a.kind === "sell") return !r.mySellOrders.length;
+  return false;
+}
+/* Give your free slots to the best new orders, best ISK/day first.
+   Rows past the limit lose only their new-order steps: a row with a
+   reprice or cancel step stays, a row with nothing left is dropped.
+   Rows keep their result in slotGranted, so the detail view and the
+   copy button (which call buildActions again) show the same steps. */
+function applySlotBudget(rows) {
+  const free = freeOrderSlots();
+  if (free == null) return;
+  const needing = rows.filter((r) => buildActions(r).some((a) => actionNeedsSlot(r, a)));
+  needing.sort((a, b) => (b.iskPerDay - a.iskPerDay) || (b.profitUnit - a.profitUnit));
+  needing.forEach((r, i) => { r.slotGranted = i < free; });
+  for (const r of needing) {
+    if (r.slotGranted) continue;
+    r.actionText = buildActions(r).map((a) => `${a.text}`).join(" Then: ");
+  }
+  for (let i = rows.length - 1; i >= 0; i--) if (!buildActions(rows[i]).length) rows.splice(i, 1);
+}
 function buildActions(r) {
   /* Only actions the user can perform right now are returned:
-   * - buy: docked + connected, a free order slot, wallet covers >=1 unit at
-   *   the target price, and the flip still pays after fees at that price.
+   * - buy: docked + connected, a free order slot, wallet covers the full
+   *   quantity at the target price plus the broker fee, and the flip
+   *   still pays after fees at that price.
    * - sell: units are already in the hangar at this hub (no sell order yet
-   *   also needs a free slot). Never a future sale of units not yet bought.
-   * - reprice / cancel: only for the user's own open orders at this hub,
-   *   and only when the order is beaten or loses money. Never "hold". */
+   *   also needs a free slot) and the wallet covers the broker fee.
+   *   Never a future sale of units not yet bought.
+   * - reprice: only for the user's own open orders at this hub, only when
+   *   the order is beaten, and only when the wallet covers the escrow
+   *   top-up (buy) or relist fee it costs now. Cancel: free, always shown. */
   const steps = [];
   if (!state.hasAuth || state.docked !== true || !state.hubId) return steps;
-  const slots = orderSlots();
-  const freeSlots = slots == null ? 0 : slots - state.openOrders.length;
-  const slotOk = !r.slotBlocked && freeSlots > 0; // slotBlocked: applySlotBudget already spent the free slots on better rows
+  const freeSlots = freeOrderSlots() ?? 0;
+  const slotOk = freeSlots > 0 && r.slotGranted !== false;
   const cap = tradingCapital();
+  const deniedSteps = r._unaffordSteps || null;
+  const payableOk = (a) => cap > 0 && actionUpfrontCost(r, a) <= cap && !(deniedSteps && deniedSteps.has(stepKey(a)));
 
   // Your buy orders: reprice only if beaten; cancel only if it loses money.
   for (const o of r.myBuyOrders) {
@@ -1398,10 +1418,10 @@ function buildActions(r) {
     if (o.is_buy_order && net < 0) {
       steps.push({ kind: "cancel", qty: o.volume_remain, price: o.price,
         text: `Cancel your buy at ${fmtIsk(o.price)} for ${fmtNum(o.volume_remain)} units. You would lose ${fmtIsk(Math.abs(net))} per unit at the sell price of ${fmtIsk(r.sellPriceForMe)}.` });
-    } else if (r.buyTargetExMe != null && o.price < r.buyTargetExMe && !aboveAvg(r, r.buyPriceForMe)
-        && !(r.repriceBuyBlocked && r.repriceBuyBlocked.has(o.order_id))) {
-      steps.push({ kind: "reprice-buy", qty: o.volume_remain, from: o.price, price: r.buyPriceForMe, orderId: o.order_id,
-        text: `Reprice your buy: change ${fmtIsk(o.price)} to ${fmtIsk(r.buyPriceForMe)} for ${fmtNum(o.volume_remain)} units. You are beaten by ${fmtIsk(r.buyTargetExMe)}.` });
+    } else if (r.buyTargetExMe != null && o.price < r.buyTargetExMe && !aboveAvg(r, r.buyPriceForMe)) {
+      const st = { kind: "reprice-buy", qty: o.volume_remain, from: o.price, price: r.buyPriceForMe, orderId: o.order_id,
+        text: `Reprice your buy: change ${fmtIsk(o.price)} to ${fmtIsk(r.buyPriceForMe)} for ${fmtNum(o.volume_remain)} units. You are beaten by ${fmtIsk(r.buyTargetExMe)}.` };
+      if (payableOk(st)) steps.push(st);
     }
   }
 
@@ -1411,12 +1431,16 @@ function buildActions(r) {
   // the sell step below is the action for stock in the hangar, and showing
   // BUY too would ask for a second slot and a second purchase of an item
   // you already have.
-  if (!r.myBuyOrders.length && r.heldHubQty <= 0 && slotOk && r.buyQtyPlan > 0) {
+  if (!r.myBuyOrders.length && !r.mySellOrders.length && r.heldHubQty <= 0 && slotOk && r.buyQtyPlan > 0) {
     const unitCost = r.buyPriceForMe * (1 + r.fees.broker);
     const unitNet = r.sellPriceForMe * (1 - r.fees.salesTax - r.fees.broker) - unitCost;
-    if (unitNet > 0 && !aboveAvg(r, r.buyPriceForMe) && (cap <= 0 || unitCost <= cap)) {
-      steps.push({ kind: "buy", qty: r.buyQtyPlan, price: r.buyPriceForMe,
-        text: `Buy ${fmtNum(r.buyQtyPlan)} for ${fmtIsk(r.buyPriceForMe)} each (total ${fmtIsk(r.buyQtyPlan * r.buyPriceForMe)}).${r.buyTargetExMe != null ? " One tick above the best buy of " + fmtIsk(r.bestBuyExMe != null ? r.bestBuyExMe : r.bestBuy) + "." : ""}` });
+    // Quantity the wallet can pay for in full now (price + broker fee),
+    // also held down by the shared-wallet split in applyCapitalBudget.
+    let qty = r._buyQtyCap != null ? Math.min(r.buyQtyPlan, r._buyQtyCap) : r.buyQtyPlan;
+    qty = qtyWithinCash(r, "buy", qty, r.buyPriceForMe, cap);
+    if (qty > 0 && unitNet > 0 && !aboveAvg(r, r.buyPriceForMe)) {
+      steps.push({ kind: "buy", qty, price: r.buyPriceForMe,
+        text: `Buy ${fmtNum(qty)} for ${fmtIsk(r.buyPriceForMe)} each (total ${fmtIsk(qty * r.buyPriceForMe)}).${r.buyTargetExMe != null ? " One tick above the best buy of " + fmtIsk(r.bestBuyExMe != null ? r.bestBuyExMe : r.bestBuy) + "." : ""}` });
     }
   }
 
@@ -1424,17 +1448,22 @@ function buildActions(r) {
   // this needs a free slot; extra units on top of an open sell order do not.
   if (r.heldHubQty > 0 && (r.mySellOrders.length || slotOk)) {
     const netUnit = r.sellPriceForMe * (1 - r.fees.salesTax - r.fees.broker);
-    if (netUnit > 0 && !belowAvg(r, r.sellPriceForMe)) {
-      steps.push({ kind: "sell", qty: r.heldHubQty, price: r.sellPriceForMe,
-        text: `Sell ${fmtNum(r.heldHubQty)} you already hold here for ${fmtIsk(r.sellPriceForMe)} each (total ${fmtIsk(r.heldHubQty * r.sellPriceForMe)}).${r.sellTargetExMe != null ? " One tick below the lowest sell of " + fmtIsk(r.bestSellExMe != null ? r.bestSellExMe : r.sellTargetExMe) + "." : ""}` });
+    // Units whose broker fee the wallet can pay now, also held down by
+    // the shared-wallet split in applyCapitalBudget.
+    let qty = r._sellQtyCap != null ? Math.min(r.heldHubQty, r._sellQtyCap) : r.heldHubQty;
+    qty = qtyWithinCash(r, "sell", qty, r.sellPriceForMe, cap);
+    if (qty > 0 && netUnit > 0 && !belowAvg(r, r.sellPriceForMe)) {
+      steps.push({ kind: "sell", qty, price: r.sellPriceForMe,
+        text: `Sell ${fmtNum(qty)} you already hold here for ${fmtIsk(r.sellPriceForMe)} each (total ${fmtIsk(qty * r.sellPriceForMe)}).${r.sellTargetExMe != null ? " One tick below the lowest sell of " + fmtIsk(r.bestSellExMe != null ? r.bestSellExMe : r.sellTargetExMe) + "." : ""}` });
     }
   }
 
   // Your sell orders: reprice only if beaten.
   for (const o of r.mySellOrders) {
     if (r.sellTargetExMe != null && o.price > r.sellTargetExMe && !belowAvg(r, r.sellPriceForMe)) {
-      steps.push({ kind: "reprice-sell", qty: o.volume_remain, from: o.price, price: r.sellPriceForMe,
-        text: `Reprice your sell: change ${fmtIsk(o.price)} to ${fmtIsk(r.sellPriceForMe)} for ${fmtNum(o.volume_remain)} units. ${fmtIsk(r.sellTargetExMe)} is lower than you.` });
+      const st = { kind: "reprice-sell", qty: o.volume_remain, from: o.price, price: r.sellPriceForMe, orderId: o.order_id,
+        text: `Reprice your sell: change ${fmtIsk(o.price)} to ${fmtIsk(r.sellPriceForMe)} for ${fmtNum(o.volume_remain)} units. ${fmtIsk(r.sellTargetExMe)} is lower than you.` };
+      if (payableOk(st)) steps.push(st);
     }
   }
   return steps;
@@ -1492,11 +1521,10 @@ function trendCell(r) {
 }
 function renderTable() {
   const tb = $("actionsBody"); tb.innerHTML = "";
-  const cp = state.capitalPlan;
-  $("actionsSub").textContent = state.rows.length ? `— ${state.rows.length} item(s) at ${state.hubName || state.hubId}` + (cp && cp.known ? ` · planned buys ${fmtIsk(cp.used)} of ${fmtIsk(cp.cap)}` : "") : "";
+  $("actionsSub").textContent = state.rows.length ? `— ${state.rows.length} item(s) at ${state.hubName || state.hubId}` : "";
   if (!state.rows.length) {
     const tr = el("tr"); const td = el("td", "empty", state.hasAuth && state.docked === true
-      ? "No action you can perform right now matches the filters. An action needs a free order slot and enough ISK for a buy, stock in this station for a sell, or one of your orders beaten or losing money. Loosen the filters."
+      ? "No action you can do now at this hub: a buy needs a free slot, enough ISK for 1 unit and a price that pays after your fees; a sell needs stock here; a reprice or cancel needs one of your orders here. Nothing is hidden — there is just nothing to do."
       : "No actions to show. Connect with a token and dock at a station or structure — only actions you can perform now are listed.");
       td.colSpan = 3; tr.appendChild(td); tb.appendChild(tr); return;
   }
@@ -1514,6 +1542,7 @@ function renderTable() {
     if (r.mine) nm.appendChild(el("span", "badge mine", "your order"));
     else if (r.held) nm.appendChild(el("span", "badge", "you hold"));
     if (state.hubIsUpwell) nm.appendChild(el("span", "badge upwell", "upwell"));
+    if (r.wideSpread) nm.appendChild(el("span", "badge stale", "wide spread"));
     wrap.appendChild(nm); item.appendChild(wrap);
     const sub = el("div", "itemsub");
     const myNote = [];
@@ -1747,7 +1776,7 @@ function bind() {
       if (hubChanged || state.marketKey !== state.hubId + ":" + state.regionId) { state.marketKey = ""; scheduleAnalyze(); }
       else if (state.byType) applyFilters(); else scheduleAnalyze();
       msg.textContent = `Connected as ${state.charName}.` + (failed.length ? " Some data failed to load." : "");
-      setStatus(`Connected as ${state.charName} — market reloads automatically; filters apply at once.`, "ok");
+      setStatus(`Connected as ${state.charName} — market reloads automatically; all actions are shown, best first.`, "ok");
       toast("Connected as " + state.charName + ". Fees personalised.");
     } catch (e) {
       msg.className = "msg err";
@@ -1758,7 +1787,7 @@ function bind() {
   $("forgetBtn").addEventListener("click", forgetSession);
   $("exportBtn").addEventListener("click", exportCsv);
   const refilter = () => { applyFilters(); };
-  ["fSearch"] // trading filters are automatic; only search stays manual
+  ["fSearch"] // search is the only manual filter; search hides rows by name, nothing else is cut
     .forEach((id) => { const n = $(id); n.addEventListener("input", refilter); n.addEventListener("change", refilter); });
 }
 
