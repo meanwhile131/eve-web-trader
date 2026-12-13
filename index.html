@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Station Trading Advisor — EVE Online optimal actions</title>
+<meta name="description" content="Static, no-framework EVE Online station-trading advisor. Paste an API Explorer refresh token (or your own OAuth credentials) to load your wallet, orders, assets and skills from ESI, then get fee-accurate undercut/ flip actions per item.">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="wrap topbar-in">
+    <div>
+      <h1>Station Trading <span>Advisor</span></h1>
+      <p class="sub">Optimal station-trading actions from live ESI market data — your real fees, your real orders, your real wallet.</p>
+    </div>
+    <div class="charbox" id="charBox" hidden>
+      <img id="charPortrait" alt="" width="48" height="48">
+      <div>
+        <strong id="charName">—</strong>
+        <div class="muted small" id="charMeta">—</div>
+      </div>
+      <button type="button" id="forgetBtn" class="btn ghost">Forget token</button>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <!-- ===================== token panel ===================== -->
+  <section class="card" aria-labelledby="ssoH">
+    <h2 id="ssoH">1 · Connect</h2>
+    <form id="tokenForm" autocomplete="off">
+      <div class="grid2">
+        <label class="field grow">
+          <span>Token</span>
+          <span class="pw">
+            <input id="refreshToken" type="password" spellcheck="false" autocomplete="off"
+                   placeholder="Paste refresh token from API Explorer…">
+            <button type="button" class="btn mini ghost" data-show="refreshToken">Show</button>
+          </span>
+        </label>
+        <label class="field">
+          <span>Client ID</span>
+          <input id="clientId" type="text" spellcheck="false" value="" placeholder="Your CCP app Client ID (optional for Explorer tokens)" autocomplete="off">
+        </label>
+      </div>
+      <div class="row wrapgap">
+        <button type="submit" class="btn primary" id="connectBtn">Connect</button>
+        <span class="pill ok" id="scopesPill" hidden>scopes: —</span>
+        <span class="pill" id="feePill" hidden>fees: —</span>
+        <span class="pill" id="slotPill" hidden>order slots: —</span>
+        <span class="pill warn" id="tokenPill" hidden>token expires: —</span>
+      </div>
+      <p id="tokenMsg" class="msg" role="status"></p>
+    </form>
+  </section>
+
+  <!-- ===================== actions ===================== -->
+  <section class="card" aria-labelledby="actH">
+    <h2 id="actH">2 · Do this now: buy / sell / reprice <span class="muted small" id="actionsSub"></span></h2>
+    <div class="row wrapgap">
+      <span id="hubNameText" class="hubname">— connect to use your current location —</span>
+      <span id="locationText" class="muted">Connect with a token to read your current station or structure.</span>
+    </div>
+    <div class="filters">
+      <div class="field grow" aria-live="polite">
+        <span>Trading filters — picked for you</span>
+        <span id="autoFilterText" class="muted">Connect and dock at your station. Filters are then picked from your fees, wallet and free order slots.</span>
+      </div>
+      <label class="field"><span>Search item or type ID</span><input id="fSearch" type="search" spellcheck="false" placeholder="e.g. Tritanium, 34"></label>
+    </div>
+    <div class="row wrapgap">
+      <button type="button" class="btn" id="exportBtn" disabled>Export CSV</button>
+      <span class="pill" id="autoRefreshPill" title="No refresh button: ESI response headers (Expires) say when new data is ready. The page reloads itself then, and proves unchanged data with a cheap 304 revalidation.">auto-refresh: —</span>
+      <span class="muted small" id="statusLine">Connect above: the tool uses your current station or structure as the hub, and opens the in-game market window when you click an action.</span>
+    </div>
+    <progress id="progressBar" max="100" value="0" hidden></progress>
+    <p class="msg" id="progressText" role="status"></p>
+    <div class="tablewrap">
+      <table id="actionsTable">
+        <caption class="sr">Recommended station-trading actions per item. Sortable columns.</caption>
+        <thead><tr id="theadRow"></tr></thead>
+        <tbody id="actionsBody">
+          <tr><td colspan="3" class="empty">Connect with a token to load actions for your current station.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="muted small">Only actions you can perform right now are listed: a buy needs a free order slot and enough ISK for at least one unit at a price that pays after fees; a sell needs units already in this station; a reprice or cancel needs one of your open orders here that is beaten or losing money. The buys shown together also fit your wallet: they are funded best ISK/day first, and a buy gets a smaller quantity, or drops out, when your wallet runs out. Sell and cancel steps need no new ISK, so they stay. Nothing is listed in public mode or while you are not docked. Reprice and cancel steps for your own orders are included when they apply. Margin % and ISK/day are after broker fee + sales tax at <em>your</em> skills/standings. Prices are ESI-cached (up to ~5 min behind the live market). The page reloads itself when ESI’s Expires header passes — no refresh button; unchanged data is confirmed with a cheap 304.</p>
+  </section>
+
+  <p class="muted small foot">
+    Not affiliated with CCP Games. EVE, ESI and the EVE SSO are trademarks of CCP hf. This is a fan-made static tool:
+    no framework, no build step, no tracking, no server — just <code>index.html</code>, <code>styles.css</code> and <code>app.js</code>.
+    Fees are hardcoded in <code>app.js</code> (<code>FEE_RATES</code>, verified live 2026-12-13 against the SDE skill records at <code>sde.evetech.net/tranquility/latest/types/{id}.json</code>):
+    broker fee 3% − 0.3%/Broker Relations level; sales tax 7.5% × (1 − 11% × Accounting level); relist discount 50% + 6 pts/Advanced Broker Relations level, capped at 80%.
+    The numbers not in the SDE descriptions also stay in code: the standings discount (−0.03% faction / −0.02% corp per point, floor 1%, minimum 100 ISK), the Upwell SCC surcharge (0.5%), the Upwell owner placeholder, and the base of 5 order slots. Upwell structures charge their own owner % on top — the tool flags them and uses a 1.5% placeholder until you set the structure's real fee.
+    ESI compatibility date: <code>2026-11-19</code>. Static data that ESI dropped at that date (solar systems, NPC stations, item types, factions) comes live from CCP's SDE API (<code>sde.evetech.net</code>); nothing about stations or systems is hardcoded. Skill IDs are hardcoded in <code>app.js</code> (<code>SKILL</code>).
+  </p>
+</main>
+
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+<dialog id="itemDialog" aria-labelledby="dlgH">
+  <div class="row between">
+    <h2 id="dlgH">Item detail</h2>
+    <form method="dialog"><button type="submit" class="btn mini ghost" aria-label="Close" autofocus>✕</button></form>
+  </div>
+  <div id="dlgBody"></div>
+</dialog>
+
+<noscript><p style="padding:1rem">This tool needs JavaScript (it talks directly to CCP's public ESI/SSO APIs from your browser). No framework is used — just vanilla JS.</p></noscript>
+<script src="app.js" defer></script>
+</body>
+</html>
