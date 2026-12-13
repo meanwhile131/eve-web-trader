@@ -1143,7 +1143,11 @@ async function loadCharacterData() {
 		() => esi(`/characters/${id}/`, {}),
 		() => esi(`/characters/${id}/skills/`, { auth: true }),
 		() => esi(`/characters/${id}/wallet/`, { auth: true }),
-		() => esi(`/characters/${id}/orders/`, { auth: true }),
+		// paginateAll: an open-order list over one page (1000 per page) would
+		// under-count your open orders and over-state free slots, so a new
+		// SELL/BUY order showed up even with 0 slots free. Assets already
+		// paginate the same way.
+		() => esi(`/characters/${id}/orders/`, { auth: true, paginateAll: true }),
 		() => esi(`/characters/${id}/orders/history/`, { auth: true }),
 		() => esi(`/characters/${id}/assets/`, { auth: true, paginateAll: true }),
 		() => esi(`/characters/${id}/standings/`, { auth: true }),
@@ -1502,10 +1506,11 @@ function isExtremeSpread(buyBid, sellAsk, refMedian) {
 	return true;
 }
 /* No margin, volume, ISK/day, spread or capital cut is made. Every item
-   with an action you can do now is listed, best action first (the
-   default sort is ISK/day, highest first) — except for your free order
-   slots: only as many new buy/sell orders are suggested as you have
-   free slots (see applySlotBudget). Reprice and cancel steps need no
+   with an action you can do now is listed, sells first (a sell frees
+   capital for future trades), then best ISK/day (the default sort) —
+   except for your free order slots: only as many new orders are
+   suggested as you have free slots, and a new sell wins a slot over a
+   fresh buy (see applySlotBudget). Reprice and cancel steps need no
    new slot, so they are always shown. */
 function renderListInfo(count) {
 	const t = $("autoFilterText");
@@ -1518,8 +1523,8 @@ function renderListInfo(count) {
 	const slotText =
 		free == null
 			? ""
-			: ` New orders use your ${free} free slot${free === 1 ? "" : "s"}, best ISK/day first.`;
-	t.textContent = `All ${count} item(s) with an action you can do now within your free slots and your wallet. Default order: best ISK/day first.${slotText}`;
+			: ` New sell orders win free slots over new buys; ${free} free slot${free === 1 ? "" : "s"} in all.`;
+	t.textContent = `All ${count} item(s) with an action you can do now within your free slots and your wallet. Order: sells first (they free capital for future trades), then best ISK/day. Buys use only the wallet left after sells.${slotText}`;
 }
 function prefilterCandidates(byType) {
 	const fees = feesFor(state.hubIsUpwell);
@@ -2059,15 +2064,21 @@ function buildRows(byType, hist) {
 		if (!buildActions(row).length) continue; // only actions you can actually perform now
 		rows.push(row);
 	}
-	applySlotBudget(rows); // new orders only up to your free slots, best first
-	applyCapitalBudget(rows); // steps only up to your wallet balance, best first
+	applySlotBudget(rows); // new orders only up to your free slots, sells first
+	applyCapitalBudget(rows); // steps only up to your wallet balance, sells then buys
+	// Default order is sell first, then best ISK/day: selling frees capital
+	// for future trades, and the user can still re-sort by any column.
+	const ranks = new Map(rows.map((r) => [r, rowStepRank(r)]));
 	rows.sort((a, b) => {
 		const av = a[state.sortKey],
 			bv = b[state.sortKey];
-		return (
-			(av < bv ? -1 : av > bv ? 1 : 0) * (state.sortDir === 1 ? 1 : -1) ||
-			b.iskPerDay - a.iskPerDay
-		);
+		const keyCmp =
+			(av < bv ? -1 : av > bv ? 1 : 0) * (state.sortDir === 1 ? 1 : -1);
+		if (state.sortKey === "iskPerDay")
+			return (
+				ranks.get(a) - ranks.get(b) || keyCmp || b.profitUnit - a.profitUnit
+			);
+		return keyCmp || ranks.get(a) - ranks.get(b) || b.iskPerDay - a.iskPerDay;
 	});
 	renderListInfo(rows.length);
 	return rows;
@@ -2139,7 +2150,34 @@ function qtyWithinCash(r, kind, qty, price, cash) {
 	while (q > 0 && actionUpfrontCost(r, { kind, qty: q, price }) > cash) q--;
 	return q;
 }
-/* Split your wallet over the steps, best ISK/day first — the same rule
+/* Sell first, buy last: a sell (or a reprice that helps a sell order
+   sell, or a cancel that frees locked escrow) brings capital back for
+   future trades, so it must never lose a free slot or wallet money to
+   a fresh buy. Lower priority number = do it earlier. A WAIT step
+   ranks by the step it is waiting to become. */
+const STEP_PRIORITY = {
+	sell: 0,
+	"reprice-sell": 1,
+	cancel: 2,
+	"reprice-buy": 3,
+	buy: 4,
+};
+function stepPriority(a) {
+	const k = a.kind === "wait" ? a.intendedKind : a.kind;
+	return STEP_PRIORITY[k] ?? 3;
+}
+/* Best (earliest) step priority a row offers now; 5 when it offers none. */
+function rowStepRank(r) {
+	const steps = buildActions(r);
+	if (!steps.length) return 5;
+	return Math.min(...steps.map(stepPriority));
+}
+function sellFirstCmp(a, b, ranks) {
+	const ra = ranks ? ranks.get(a) : rowStepRank(a);
+	const rb = ranks ? ranks.get(b) : rowStepRank(b);
+	return ra - rb || b.iskPerDay - a.iskPerDay || b.profitUnit - a.profitUnit;
+}
+/* Split your wallet over the steps, sells first — the same rule
    as applySlotBudget. A buy or sell that does not fully fit shrinks to
    the units that fit (0 drops the step). A reprice that does not fit
    is dropped. Cancel steps are free and always stay. The result is
@@ -2147,45 +2185,61 @@ function qtyWithinCash(r, kind, qty, price, cash) {
    detail view and copy button show the same steps. */
 function applyCapitalBudget(rows) {
 	let remaining = tradingCapital();
-	const ordered = [...rows].sort(
-		(a, b) => b.iskPerDay - a.iskPerDay || b.profitUnit - a.profitUnit,
-	);
+	const ranks = new Map(rows.map((r) => [r, rowStepRank(r)]));
+	const ordered = [...rows].sort((a, b) => sellFirstCmp(a, b, ranks));
 	for (const r of ordered) {
 		r._buyQtyCap = null;
 		r._sellQtyCap = null;
 		r._unaffordSteps = null;
-		const rawSteps = buildActions(r); // slot- and single-step-affordability checked; no shared wallet yet
-		const denied = new Set();
-		for (const a of rawSteps) {
-			if (a.kind === "buy") {
-				const q = qtyWithinCash(r, "buy", a.qty, a.price, remaining);
-				r._buyQtyCap = q;
-				if (q > 0) {
-					remaining -= actionUpfrontCost(r, {
-						kind: "buy",
-						qty: q,
-						price: a.price,
-					});
-					if (q !== a.qty) r.buyQtyPlan = q;
+	}
+	const deniedOf = (r) => {
+		if (!r._unaffordSteps) r._unaffordSteps = new Set();
+		return r._unaffordSteps;
+	};
+	// Pass 1 (tiers 0-2): cash-freeing steps — sells, sell reprices and
+	// cancels — across every row before any step that spends capital.
+	// Pass 2 (tiers 3-4): buy reprices, then fresh buys, sized only with
+	// the wallet left after pass 1. Sale money is NOT credited early:
+	// it reaches the wallet only when the item actually sells, so a buy
+	// is never sized on money you do not have yet.
+	for (const tier of [0, 1, 2, 3, 4]) {
+		for (const r of ordered) {
+			const rawSteps = buildActions(r).filter(
+				(a) => stepPriority(a) === tier && a.kind !== "wait",
+			);
+			for (const a of rawSteps) {
+				if (a.kind === "buy") {
+					const q = qtyWithinCash(r, "buy", a.qty, a.price, remaining);
+					r._buyQtyCap = q;
+					if (q > 0) {
+						remaining -= actionUpfrontCost(r, {
+							kind: "buy",
+							qty: q,
+							price: a.price,
+						});
+						if (q !== a.qty) r.buyQtyPlan = q;
+					}
+				} else if (a.kind === "sell") {
+					const q = qtyWithinCash(r, "sell", a.qty, a.price, remaining);
+					r._sellQtyCap = q;
+					if (q > 0) {
+						remaining -= actionUpfrontCost(r, {
+							kind: "sell",
+							qty: q,
+							price: a.price,
+						});
+						if (q !== a.qty) r.sellQtyPlan = q;
+					}
+				} else if (a.kind !== "cancel") {
+					const cost = actionUpfrontCost(r, a);
+					if (cost <= remaining) remaining -= cost;
+					else deniedOf(r).add(stepKey(a));
 				}
-			} else if (a.kind === "sell") {
-				const q = qtyWithinCash(r, "sell", a.qty, a.price, remaining);
-				r._sellQtyCap = q;
-				if (q > 0) {
-					remaining -= actionUpfrontCost(r, {
-						kind: "sell",
-						qty: q,
-						price: a.price,
-					});
-					if (q !== a.qty) r.sellQtyPlan = q;
-				}
-			} else if (a.kind !== "cancel" && a.kind !== "wait") {
-				const cost = actionUpfrontCost(r, a);
-				if (cost <= remaining) remaining -= cost;
-				else denied.add(stepKey(a));
 			}
 		}
-		if (denied.size) r._unaffordSteps = denied;
+	}
+	for (const r of ordered) {
+		if (r._unaffordSteps && !r._unaffordSteps.size) r._unaffordSteps = null;
 		r.actionText = buildActions(r)
 			.map((a) => `${a.text}`)
 			.join(" Then: ");
@@ -2201,19 +2255,35 @@ function actionNeedsSlot(r, a) {
 	if (a.kind === "sell") return !r.mySellOrders.length;
 	return false;
 }
-/* Give your free slots to the best new orders, best ISK/day first.
-   Rows past the limit lose only their new-order steps: a row with a
-   reprice or cancel step stays, a row with nothing left is dropped.
-   Rows keep their result in slotGranted, so the detail view and the
-   copy button (which call buildActions again) show the same steps. */
+/* Give your free slots to new orders, sells first: a new sell order
+   turns stock you already hold into wallet money for future trades,
+   so it wins a slot over any fresh buy. Within the same kind the best
+   ISK/day wins. Rows past the limit lose only their new-order steps:
+   a row with a reprice or cancel step stays, a row with nothing left
+   is dropped. Rows keep their result in slotGranted, so the detail
+   view and the copy button (which call buildActions again) show the
+   same steps. */
 function applySlotBudget(rows) {
 	const free = freeOrderSlots();
 	if (free == null) return;
 	const needing = rows.filter((r) =>
 		buildActions(r).some((a) => actionNeedsSlot(r, a)),
 	);
+	const slotRank = new Map(
+		needing.map((r) => [
+			r,
+			Math.min(
+				...buildActions(r)
+					.filter((a) => actionNeedsSlot(r, a))
+					.map(stepPriority),
+			),
+		]),
+	);
 	needing.sort(
-		(a, b) => b.iskPerDay - a.iskPerDay || b.profitUnit - a.profitUnit,
+		(a, b) =>
+			slotRank.get(a) - slotRank.get(b) ||
+			b.iskPerDay - a.iskPerDay ||
+			b.profitUnit - a.profitUnit,
 	);
 	needing.forEach((r, i) => {
 		r.slotGranted = i < free;
@@ -2299,6 +2369,10 @@ function buildActions(r) {
 	if (!state.hasAuth || state.docked !== true || !state.hubId) return steps;
 	const freeSlots = freeOrderSlots() ?? 0;
 	const slotOk = freeSlots > 0 && r.slotGranted !== false;
+	// A sell with no sell order open yet is a NEW order: it needs a slot,
+	// even if slotGranted was never set (a row built before applySlotBudget).
+	const sellNeedsSlot = !r.mySellOrders.length;
+	const sellSlotOk = !sellNeedsSlot || slotOk;
 	const cap = tradingCapital();
 	const deniedSteps = r._unaffordSteps || null;
 	const payableOk = (a) =>
@@ -2316,9 +2390,22 @@ function buildActions(r) {
 			const text = `Cancel your buy at ${fmtIsk(o.price)} for ${fmtNum(o.volume_remain)} units. You would lose ${fmtIsk(Math.abs(net))} per unit at the sell price of ${fmtIsk(r.sellPriceForMe)}.`;
 			if (waitMs > 0) {
 				scheduleDelayRefresh(Date.now() + waitMs);
-				steps.push(waitStep(o, "cancel", `${text} You cannot do this yet: the operation delay ends in ${fmtWait(waitMs)}.`, waitMs));
+				steps.push(
+					waitStep(
+						o,
+						"cancel",
+						`${text} You cannot do this yet: the operation delay ends in ${fmtWait(waitMs)}.`,
+						waitMs,
+					),
+				);
 			} else {
-				steps.push({ kind: "cancel", qty: o.volume_remain, price: o.price, orderId: o.order_id, text });
+				steps.push({
+					kind: "cancel",
+					qty: o.volume_remain,
+					price: o.price,
+					orderId: o.order_id,
+					text,
+				});
 			}
 		} else if (
 			r.buyTargetExMe != null &&
@@ -2335,7 +2422,14 @@ function buildActions(r) {
 			};
 			if (waitMs > 0) {
 				scheduleDelayRefresh(Date.now() + waitMs);
-				steps.push(waitStep(o, "reprice-buy", `${st.text} You cannot do this yet: the operation delay ends in ${fmtWait(waitMs)}.`, waitMs));
+				steps.push(
+					waitStep(
+						o,
+						"reprice-buy",
+						`${st.text} You cannot do this yet: the operation delay ends in ${fmtWait(waitMs)}.`,
+						waitMs,
+					),
+				);
 			} else if (payableOk(st)) steps.push(st);
 		}
 	}
@@ -2373,9 +2467,11 @@ function buildActions(r) {
 		}
 	}
 
-	// Sell stock already in the hangar at this hub. With no sell order open
-	// this needs a free slot; extra units on top of an open sell order do not.
-	if (r.heldHubQty > 0 && (r.mySellOrders.length || slotOk)) {
+	// Sell stock already in the hangar: only when you have no sell order
+	// open for this item. If an order is open, it already sells the item;
+	// extra hangar units join it only when the game asks for more.
+	// A new sell order also needs a free slot.
+	if (r.heldHubQty > 0 && !r.mySellOrders.length && sellSlotOk) {
 		const netUnit = r.sellPriceForMe * (1 - r.fees.salesTax - r.fees.broker);
 		// Units whose broker fee the wallet can pay now, also held down by
 		// the shared-wallet split in applyCapitalBudget.
@@ -2412,7 +2508,14 @@ function buildActions(r) {
 			const waitMs = operationWaitMs(o);
 			if (waitMs > 0) {
 				scheduleDelayRefresh(Date.now() + waitMs);
-				steps.push(waitStep(o, "reprice-sell", `${st.text} You cannot do this yet: the operation delay ends in ${fmtWait(waitMs)}.`, waitMs));
+				steps.push(
+					waitStep(
+						o,
+						"reprice-sell",
+						`${st.text} You cannot do this yet: the operation delay ends in ${fmtWait(waitMs)}.`,
+						waitMs,
+					),
+				);
 			} else if (payableOk(st)) steps.push(st);
 		}
 	}
@@ -2550,18 +2653,21 @@ function renderTable() {
 		const actTd = el("td", "doaction");
 		const actBox = el("div", "actsteps");
 		actsSteps.forEach((a) => {
-			const line = el(a.kind === "wait" ? "div" : "button", "actstep " + a.kind);
+			const line = el(
+				a.kind === "wait" ? "div" : "button",
+				"actstep " + a.kind,
+			);
 			if (a.kind !== "wait") line.type = "button";
 			const short = actionShort(a);
 			line.title =
 				a.kind === "wait"
 					? a.text
 					: a.text +
-							" — Copy " +
-							fmtPriceCopy(a.price) +
-							" ISK and open " +
-							r.name +
-							" in your in-game market window";
+						" — Copy " +
+						fmtPriceCopy(a.price) +
+						" ISK and open " +
+						r.name +
+						" in your in-game market window";
 			line.setAttribute("aria-label", line.title);
 			if (a.kind !== "wait") line.onclick = () => onActionClick(r, a);
 			const verb = el(
@@ -2832,11 +2938,10 @@ function showDetail(r) {
       <div class="detbox"><h3>Do this now</h3><div class="actsteps">${
 				buildActions(r).length
 					? buildActions(r)
-							.map(
-								(a, i) =>
-									a.kind === "wait"
-										? `<div class="actstep ${a.kind}" title="${esc(a.text)}"><span class="actverb ${a.kind}">${ACTION_VERB[a.kind] || a.kind.toUpperCase()}</span> ${esc(a.text)}</div>`
-										: `<button type="button" class="actstep ${a.kind}" data-act="${i}" title="Copy ${fmtPriceCopy(a.price)} ISK and open ${esc(r.name)} in your in-game market window"><span class="actverb ${a.kind}">${ACTION_VERB[a.kind] || a.kind.toUpperCase()}</span> ${esc(a.text)}</button>`,
+							.map((a, i) =>
+								a.kind === "wait"
+									? `<div class="actstep ${a.kind}" title="${esc(a.text)}"><span class="actverb ${a.kind}">${ACTION_VERB[a.kind] || a.kind.toUpperCase()}</span> ${esc(a.text)}</div>`
+									: `<button type="button" class="actstep ${a.kind}" data-act="${i}" title="Copy ${fmtPriceCopy(a.price)} ISK and open ${esc(r.name)} in your in-game market window"><span class="actverb ${a.kind}">${ACTION_VERB[a.kind] || a.kind.toUpperCase()}</span> ${esc(a.text)}</button>`,
 							)
 							.join("")
 					: '<p class="muted small">No action you can perform right now for this item.</p>'
@@ -3027,7 +3132,7 @@ function bind() {
 				`Connected as ${state.charName}.` +
 				(failed.length ? " Some data failed to load." : "");
 			setStatus(
-				`Connected as ${state.charName} — market reloads automatically; all actions are shown, best first.`,
+				`Connected as ${state.charName} — market reloads automatically; all actions are shown, sells first.`,
 				"ok",
 			);
 			toast("Connected as " + state.charName + ". Fees personalised.");
@@ -3109,7 +3214,12 @@ async function restoreSession() {
 
 document.addEventListener("visibilitychange", () => {
 	if (document.hidden || !autoRefreshWanted) return;
-	if (delayWakeAt && Date.now() >= delayWakeAt && state.byType && !state.analyzing) {
+	if (
+		delayWakeAt &&
+		Date.now() >= delayWakeAt &&
+		state.byType &&
+		!state.analyzing
+	) {
 		clearTimeout(delayTimer);
 		delayTimer = 0;
 		delayWakeAt = 0;
