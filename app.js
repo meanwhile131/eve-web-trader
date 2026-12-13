@@ -67,18 +67,23 @@ function setStatus(msg, kind) {
    for the whole request — including the loadCharacterData burst and the
    token exchange, which run before analyze() starts and previously
    showed requests in DevTools with no bar at all. */
-let netFlights = 0, progPct = null, retryHolds = 0;
+let netFlights = 0, progPct = null, retryHolds = 0, progSeq = 0;
 function renderProgressBar() {
   const b = $("progressBar");
   if (!b) return;
   const busy = netFlights > 0 || retryHolds > 0;
   b.hidden = progPct == null && !busy;
   // No value attribute while busy: the browser draws an indeterminate bar.
-  if (progPct != null) b.value = Math.round(progPct * 100);
+  // Keep the exact fraction (max 1, no rounding to whole percents): history
+  // updates move the bar by ~0.16/300 each, so rounding to Math.round(pct*100)
+  // left the value unchanged for ~19 updates in a row and the bar looked stuck.
+  b.max = 1;
+  if (progPct != null) b.value = progPct;
   else b.removeAttribute("value");
 }
 function progress(pct, label) {
-  progPct = pct;
+  progSeq++; // invalidates any delayed clear scheduled by an earlier run
+  progPct = pct == null ? null : Math.min(1, Math.max(0, pct));
   if (label) $("progressText").textContent = label;
   renderProgressBar();
 }
@@ -327,6 +332,13 @@ async function parseBody(r, paginateAll, path, headers, fullUrl) {
    pushes the timer out instead of hammering ESI. This replaces the old
    manual "Reload my data" button. */
 const esiCache = new Map(); // url -> { etag, expiresAt, data }
+let slotDiagCache = null;
+const slotDiag = () => { // write slotDiag() in the console to see the slot inputs
+  const lvl = (id) => (state.skills[id] ? String(state.skills[id].trained_skill_level ?? "?") + "/" + String(state.skills[id].active_skill_level ?? "?") : "missing");
+  return { slots: orderSlots(), hasAuth: state.hasAuth, charId: state.charId, skillsLoaded: Object.keys(state.skills).length,
+    trade: lvl(SKILL.trade), retail: lvl(SKILL.retail), wholesale: lvl(SKILL.wholesale), tycoon: lvl(SKILL.tycoon),
+    openOrders: state.openOrders.length };
+};
 let autoRefreshTimer = 0, nextRefreshAt = 0, nextCharAt = 0, nextMarketAt = 0, refreshInFlight = false, autoRefreshWanted = true;
 const CHEAP_POLL_MS = 3600000; // fallback for endpoints that send no usable Expires
 function expiresOf(r) {
@@ -369,7 +381,7 @@ async function autoRefreshTick() {
       nextCharAt = 0;
       await refreshAccess(); // renews only when the access token itself is due
       const { hubChanged } = await loadCharacterData() || {};
-      await resolveNames([...state.openOrders.map((o) => o.type_id), ...state.assets.map((a) => a.type_id)]);
+      await resolveNames([...state.openOrders.map((o) => o.type_id), ...state.assets.map((a) => a.type_id)], (done, total) => progress(total ? done / total : 1, `Item names: ${done}/${total}…`));
       updateSessionUI();
       if (hubChanged) { state.marketKey = ""; } // new hub: force a fresh market load below
       // No new Expires seen (everything answered from cache): do not
@@ -694,7 +706,7 @@ async function loadCharacterData() {
   // Names for every place an item sits or is going, so rows never show a bare id.
   await resolveNames([
     ...state.assets.map((a) => a.location_id),
-  ]);
+  ], (done, total) => progress(total ? done / total : 1, `Item names: ${done}/${total}…`));
 
   // station owner for broker-fee standings term (NPC stations only):
   // owner corporation from the SDE station record, its faction from
@@ -738,7 +750,13 @@ function updateSessionUI() {
   $("scopesPill").textContent = "scopes: " + (state.scopes.length ? state.scopes.map((s) => s.replace("esi-", "").replace(".v1", "")).join(" ") : "(auth only)");
   $("feePill").textContent = `broker ${fmtPct(f.broker, 2)} · sales tax ${fmtPct(f.salesTax, 2)} · relist −${fmtPct(f.relistDiscount, 0)}`;
   $("feePill").className = "pill";
-  $("slotPill").textContent = "order slots: " + (orderSlots() ?? "—") + ` (${state.openOrders.length} open)`;
+  const totalSlots = orderSlots();
+  const openOrders = state.openOrders.length;
+  const freeSlotsNow = totalSlots == null ? null : Math.max(0, totalSlots - openOrders);
+  $("slotPill").textContent = "free slots: " + (freeSlotsNow ?? "—") + ` (${openOrders} of ${totalSlots ?? "—"} used)`;
+  $("slotPill").title = "Slots = 5 base + 4/level Trade (II? level " + skillLvl(SKILL.trade)
+    + ") + 8/level Retail (level " + skillLvl(SKILL.retail) + ") + 16/level Wholesale (level " + skillLvl(SKILL.wholesale)
+    + ") + 32/level Tycoon (level " + skillLvl(SKILL.tycoon) + "). Open orders counted: " + state.openOrders.length + ".";
   const mins = Math.max(0, (state.expiresAt - Date.now()) / 60000);
   $("tokenPill").textContent = state.refreshToken ? `access token renews in ${Math.round(mins)} min` : `access token expires in ${Math.round(mins)} min`;
   $("tokenPill").className = "pill" + (mins < 3 ? " warn" : "");
@@ -761,11 +779,13 @@ function forgetSession() {
 }
 
 /* ---------- names / types ---------- */
-async function resolveNames(ids) {
+async function resolveNames(ids, onProgress) {
   // /universe/names only takes 32-bit IDs; larger IDs (structures) are
   // named by their detail endpoints instead (see structureInfo).
   const missing = [...new Set(ids)].filter((i) => !state.names.has(i) && i <= 2147483647);
-  for (let k = 0; k < missing.length; k += 1000) {
+  const total = missing.length;
+  if (onProgress && total) onProgress(0, total);
+  for (let k = 0; k < total; k += 1000) {
     const chunk = missing.slice(k, k + 1000);
     try {
       const data = await withRetry(async () => {
@@ -776,7 +796,10 @@ async function resolveNames(ids) {
         return r.json();
       }, { tries: 3, label: "Resolving item names" });
       for (const n of data) { state.names.set(n.id, n.name); if (n.category) state.nameCats.set(n.id, n.category); }
-    } catch { /* fall back to ids */ }
+      if (onProgress) onProgress(Math.min(total, k + chunk.length), total);
+    } catch { /* fall back to ids */
+      if (onProgress) onProgress(Math.min(total, k + chunk.length), total);
+    }
   }
   for (const i of missing) if (!state.names.has(i)) state.names.set(i, "Type " + i);
   return state.names;
@@ -870,11 +893,15 @@ function isExtremeSpread(buyBid, sellAsk, refMedian) {
    order slots, so nobody has to guess good numbers. The margin floor
    grows with the round-trip fee load (half of broker + sales tax, at
    least 2%): at untrained fees that is ~5%, with good skills ~2%.
-   The list is then capped at about twice the number of free order
-   slots (a flip uses a buy slot and a sell slot; at least 10 rows are
-   shown so there is something to browse), keeping the highest
-   ISK/day candidates and dropping each threshold to that group's
-   lowest value. Profitable-only and hiding extreme spreads are
+   The list is then capped at the number of free order slots (a flip
+   starts with one buy order now; its sell order later reuses that
+   slot after the buy fills, so one free slot starts one flip), at
+   most 40 rows, keeping the highest
+   ISK/day candidates. The ISK/day floor is dropped to that group's
+   lowest value to cap the list; the margin floor stays at the fee
+   floor above and is never raised to the group's lowest margin (that
+   could read 100%+ when the top group happens to have wide margins,
+   and would hide good flips with a normal margin). Profitable-only and hiding extreme spreads are
    always on, and capital per item never exceeds trading capital. */
 function autoMarginFloor(fees) {
   return Math.max(0.02, 0.5 * (fees.broker + fees.salesTax));
@@ -887,8 +914,14 @@ function renderAutoFilters(picked) {
 }
 function pickAutoFilters(cands, fees, capPool) {
   const slots = orderSlots();
-  const freeSlots = (state.hasAuth && slots != null) ? Math.max(0, slots - state.openOrders.length) : 10;
-  const target = Math.min(40, Math.max(10, freeSlots * 2));
+  const knownSlots = state.hasAuth && slots != null;
+  const freeSlots = knownSlots ? Math.max(0, slots - state.openOrders.length) : 10;
+  // One free slot starts one flip (buy now, sell later reuses the slot),
+  // so the cap is the slot count itself when slots are known. The old
+  // "2 per slot, at least 10 rows" browsing cap suggested starting more
+  // flips than there are slots. Unknown slots (no sign-in) keep a
+  // 10-row browsing list.
+  const target = Math.min(40, knownSlots ? freeSlots : 10);
   const floor = autoMarginFloor(fees);
   const sanePool = cands.filter((r) => r.margin >= floor);
   const pool = sanePool.length ? sanePool : cands;
@@ -897,9 +930,13 @@ function pickAutoFilters(cands, fees, capPool) {
   // already profitable after fees, so the best of them is still a flip.
   const effFloor = sanePool.length ? floor : (pool.length ? Math.min(...pool.map((r) => r.margin)) : floor);
   const picked = { margin: effFloor, vol: 0, iskDay: 0, cap: capPool || 0, target: Math.min(target, pool.length), total: pool.length };
-  if (pool.length > target) {
+  if (target > 0 && pool.length > target) {
     const top = [...pool].sort((a, b) => b.iskPerDay - a.iskPerDay).slice(0, target);
-    picked.margin = Math.max(effFloor, Math.floor(Math.min(...top.map((r) => r.margin)) * 200) / 200 || effFloor);
+    // Margin stays at the fee floor (effFloor). Raising it to the top
+    // group's lowest margin can produce absurd floors (100%+) when
+    // those items happen to have wide margins, and hides solid flips
+    // with a normal margin. The ISK/day floor below already caps the
+    // list at about the top group.
     picked.vol = Math.floor(Math.min(...top.map((r) => r.volDay)));
     picked.iskDay = Math.floor(Math.min(...top.map((r) => r.iskPerDay)) / 1000) * 1000;
   }
@@ -1005,7 +1042,8 @@ async function analyze() {
     const key = state.hubId + ":" + state.regionId;
     if (state.marketKey !== key) { state.byType = null; state.histMap.clear(); state.marketKey = key; }
     progress(0.02, "Resolving hub station…");
-    await resolveNames([state.hubId]);
+    await resolveNames([state.hubId], (done, total) =>
+      progress(total ? done / total : 1, `Item names: ${done}/${total}…`));
     state.hubName = state.names.get(state.hubId) || "";
     // Hub kind comes from the character-location answer (station_id vs
     // structure_id), kept from when the hub was resolved. The ESI name
@@ -1040,10 +1078,12 @@ async function analyze() {
     }
     const typeIds = [...byType.keys()];
     progress(0.66, `Resolving ${typeIds.length} item names…`);
-    await resolveNames(typeIds);
+    await resolveNames(typeIds, (done, total) =>
+      progress(0.66 + 0.06 * (total ? done / total : 1), `Item names: ${done}/${total}…`));
     if (state.hasAuth) {
       const add = [...state.myTypes].filter((t) => !byType.has(t));
-      if (add.length) await resolveNames(add);
+      if (add.length) await resolveNames(add, (done, total) =>
+        progress(0.72, `Item names: ${done}/${total}…`)); // same step, still loading names
     }
     const candIds = [...new Set([...prefilterCandidates(byType), ...heldTypeIds(byType)])];
     progress(0.72, 'Fetching 30-day market history for ' + candIds.length + ' candidate(s) (volume/day)…');
@@ -1057,7 +1097,8 @@ async function analyze() {
     renderTable();
     $("exportBtn").disabled = !state.rows.length;
     progress(1, `Done: ${state.rows.length} actions at ${state.hubName || state.hubId}.`);
-    setTimeout(() => progress(null), 1200);
+    const doneSeq = progSeq;
+    setTimeout(() => { if (progSeq === doneSeq) progress(null); }, 1200);
     scheduleAutoRefresh(); // next reload at the earliest Expires header ESI sent
   } catch (e) {
     progress(null);
@@ -1098,10 +1139,14 @@ async function applyFilters() {
   const seq = ++histFetchSeq, byType = state.byType;
   const hist = await fetchHistory(state.regionId, missing, (done, total) => progress(0.72 + 0.16 * (total ? done / total : 1), 'Market history: ' + done + '/' + total + '…'));
   if (seq !== histFetchSeq || state.byType !== byType) return; // superseded by a newer change
+  progress(0.9, 'Building fee-accurate actions…');
   for (const [tid, h] of hist) state.histMap.set(tid, h);
   state.rows = buildRows(state.byType, state.histMap);
   renderTable();
   $("exportBtn").disabled = !state.rows.length;
+  progress(1, 'Done.');
+  const doneSeq = progSeq;
+  setTimeout(() => { if (progSeq === doneSeq) progress(null); }, 1200);
 }
 let analyzeTimer = 0;
 function scheduleAnalyze() {
@@ -1217,6 +1262,7 @@ function buildRows(byType, hist) {
   const kept = rows.filter((r) => r.sellOnly || (r.margin >= picked.margin && r.volDay >= picked.vol && r.iskPerDay >= picked.iskDay));
   rows.length = 0; rows.push(...kept);
   applyCapitalBudget(rows, capPool); // fund the buys from one wallet, best ISK/day first
+  applySlotBudget(rows); // hand out the free order slots, best ISK/day first
   picked.knownCap = state.capitalPlan ? state.capitalPlan.known : false;
   picked.target = rows.length;
   picked.spent = picked.knownCap ? state.capitalPlan.used : null;
@@ -1274,6 +1320,37 @@ function applyCapitalBudget(rows, capPool) {
     if (!r.actionText) rows.splice(i, 1);
   }
 }
+/* Spend the free order slots once, across all rows, best ISK/day first.
+   Before this, every row checked freeSlots > 0 on its own, so with 1 free
+   slot every row suggested a fresh buy (or a fresh sell of held stock),
+   together needing far more slots than exist. The filter floors above
+   leaked the same way: a floor rounded down from the top row lets many
+   other rows pass. A fresh buy and a fresh sell of held stock each need
+   one new slot (they never occur on the same row: a buy needs no stock
+   held here, a sell needs stock held here); reprice/cancel steps, and a
+   sell on top of an already-open sell order, need none and are never cut.
+   Rows past the free slots lose that step, and the row too if nothing
+   else remains — the same drop rule applyCapitalBudget uses for the
+   wallet. Unknown slots (no sign-in) keep the old per-row behaviour. */
+function applySlotBudget(rows) {
+  for (const r of rows) r.slotBlocked = false;
+  const slots = orderSlots();
+  if (!state.hasAuth || slots == null) return;
+  let remaining = Math.max(0, slots - state.openOrders.length);
+  const stepsOf = new Map(rows.map((r) => [r, buildActions(r)]));
+  const needsSlot = (r) => stepsOf.get(r).some((a) => a.kind === "buy" || (a.kind === "sell" && !r.mySellOrders.length));
+  const byValue = [...rows].sort((a, b) => b.iskPerDay - a.iskPerDay);
+  for (const r of byValue) {
+    if (!needsSlot(r)) continue;
+    if (remaining > 0) remaining--;
+    else r.slotBlocked = true;
+  }
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const r = rows[i];
+    r.actionText = buildActions(r).map((a) => a.text).join(" Then: ");
+    if (!r.actionText) rows.splice(i, 1);
+  }
+}
 function trendOf(h) {
   if (!h || h.length < 14) return 0;
   const a = h.slice(-14, -7).reduce((s, d) => s + (d.average || 0), 0) / 7;
@@ -1312,6 +1389,7 @@ function buildActions(r) {
   if (!state.hasAuth || state.docked !== true || !state.hubId) return steps;
   const slots = orderSlots();
   const freeSlots = slots == null ? 0 : slots - state.openOrders.length;
+  const slotOk = !r.slotBlocked && freeSlots > 0; // slotBlocked: applySlotBudget already spent the free slots on better rows
   const cap = tradingCapital();
 
   // Your buy orders: reprice only if beaten; cancel only if it loses money.
@@ -1329,8 +1407,11 @@ function buildActions(r) {
 
   // Fresh buy: only with a free slot, enough wallet for the minimum (1 unit),
   // and a target price that still pays after fees (one tick above the best
-  // competitor buy may not).
-  if (!r.myBuyOrders.length && freeSlots > 0 && r.buyQtyPlan > 0) {
+  // competitor buy may not). Never when you already hold units at this hub:
+  // the sell step below is the action for stock in the hangar, and showing
+  // BUY too would ask for a second slot and a second purchase of an item
+  // you already have.
+  if (!r.myBuyOrders.length && r.heldHubQty <= 0 && slotOk && r.buyQtyPlan > 0) {
     const unitCost = r.buyPriceForMe * (1 + r.fees.broker);
     const unitNet = r.sellPriceForMe * (1 - r.fees.salesTax - r.fees.broker) - unitCost;
     if (unitNet > 0 && !aboveAvg(r, r.buyPriceForMe) && (cap <= 0 || unitCost <= cap)) {
@@ -1341,7 +1422,7 @@ function buildActions(r) {
 
   // Sell stock already in the hangar at this hub. With no sell order open
   // this needs a free slot; extra units on top of an open sell order do not.
-  if (r.heldHubQty > 0 && (r.mySellOrders.length || freeSlots > 0)) {
+  if (r.heldHubQty > 0 && (r.mySellOrders.length || slotOk)) {
     const netUnit = r.sellPriceForMe * (1 - r.fees.salesTax - r.fees.broker);
     if (netUnit > 0 && !belowAvg(r, r.sellPriceForMe)) {
       steps.push({ kind: "sell", qty: r.heldHubQty, price: r.sellPriceForMe,
@@ -1661,7 +1742,7 @@ function bind() {
       await connectWithRefreshToken(refresh, clientId);
       const { failed, hubChanged } = await loadCharacterData();
       // resolve names for assets/orders so tables read nicely
-      await resolveNames([...state.openOrders.map((o) => o.type_id), ...state.assets.map((a) => a.type_id), state.hubId]);
+      await resolveNames([...state.openOrders.map((o) => o.type_id), ...state.assets.map((a) => a.type_id), state.hubId], (done, total) => progress(total ? done / total : 1, `Item names: ${done}/${total}…`));
       updateSessionUI();
       if (hubChanged || state.marketKey !== state.hubId + ":" + state.regionId) { state.marketKey = ""; scheduleAnalyze(); }
       else if (state.byType) applyFilters(); else scheduleAnalyze();
@@ -1691,7 +1772,7 @@ async function restoreSession() {
     $("clientId").value = state.clientId;
     await refreshAccess(true);
     const { failed, hubChanged } = await loadCharacterData();
-    await resolveNames([...state.openOrders.map((o) => o.type_id), ...state.assets.map((a) => a.type_id), state.hubId]);
+    await resolveNames([...state.openOrders.map((o) => o.type_id), ...state.assets.map((a) => a.type_id), state.hubId], (done, total) => progress(total ? done / total : 1, `Item names: ${done}/${total}…`));
     updateSessionUI();
     { const hc = hubChanged; if (hc || state.marketKey !== state.hubId + ":" + state.regionId) { state.marketKey = ""; scheduleAnalyze(); } else if (state.byType) applyFilters(); else scheduleAnalyze(); }
     toast("Restored session as " + state.charName + (failed.length ? " (some endpoints failed)" : "") + ".");
