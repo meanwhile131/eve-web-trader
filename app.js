@@ -638,11 +638,11 @@ async function applyCharacterLocation(loc) {
 }
 function updateHubUI() {
   const elHub = $("hubNameText"), elLoc = $("locationText");
-  if (elHub) elHub.textContent = state.hubName || (state.hubId ? String(state.hubId) : "— connect to use your current location —");
+  if (elHub) elHub.textContent = state.hubName || (state.hubId ? String(state.hubId) : "—");
   if (elLoc) {
     elLoc.textContent = state.docked === false
-      ? "You are in space in system " + (state.solarSystemId || "?") + ". Dock at a station or structure and the page will switch to it on the next refresh."
-      : (state.locationError ? state.locationError : (state.hubIsUpwell ? "Current structure" : "Current station"));
+      ? "In space — dock to trade."
+      : (state.locationError ? state.locationError : (state.hubIsUpwell ? "Structure" : "Station"));
   }
   const pill = $("locationPill");
   if (pill) pill.textContent = state.hubId ? ("hub: " + (state.hubName || state.hubId)) : "hub: —";
@@ -868,18 +868,8 @@ function autoMarginFloor(fees) {
 function renderAutoFilters(picked) {
   const t = $("autoFilterText");
   if (!t) return;
-  if (!picked) {
-    t.textContent = "Connect and dock at your station. Filters are then picked from your fees, wallet and free order slots.";
-    return;
-  }
-  const capTxt = picked.cap > 0 ? fmtIsk(picked.cap) : (picked.knownCap ? fmtIsk(0) : "no limit");
-  t.textContent = "Showing about " + picked.target + " best item(s) of " + picked.total + " profitable candidate(s), picked for you: "
-    + "margin at least " + fmtPct(picked.margin, 1)
-    + ", volume at least " + fmtNum(Math.round(picked.vol)) + " per day"
-    + ", estimated at least " + fmtIsk(picked.iskDay) + " per day"
-    + ", capital per item up to " + capTxt + "."
-    + (picked.spent != null ? " Planned buys together cost " + fmtIsk(picked.spent) + " of your " + fmtIsk(picked.cap) + "." : "")
-    + " Only profitable flips after your fees. Extreme spreads are hidden.";
+  if (!picked) { t.textContent = ""; return; }
+  t.textContent = picked.target + " of " + picked.total + " items · margin ≥ " + fmtPct(picked.margin, 1) + " · volume ≥ " + fmtNum(Math.round(picked.vol)) + "/day · ≥ " + fmtIsk(picked.iskDay) + "/day";
 }
 function pickAutoFilters(cands, fees, capPool) {
   const slots = orderSlots();
