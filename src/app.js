@@ -1454,11 +1454,14 @@ async function loadCharacterData() {
 	state.assets = grab(assets, "assets", []);
 	const st = grab(standings, "standings", []);
 	state.standings = { corp: {}, faction: {} };
+	// ESI gives from_type "npc_corp" or "faction" (and "agent") and the
+	// owner id in from_id. corp holds your personal standing with NPC
+	// corporations, which the reprocessing tax and broker fee use.
 	for (const s of st || []) {
-		if (s.standing_type === "corp")
-			state.standings.corp[s.standing_owner_id] = s.standing;
-		if (s.standing_type === "faction")
-			state.standings.faction[s.standing_owner_id] = s.standing;
+		if (s.from_type === "npc_corp")
+			state.standings.corp[s.from_id] = s.standing;
+		if (s.from_type === "faction")
+			state.standings.faction[s.from_id] = s.standing;
 	}
 	state.transactions = grab(txns, "transactions", []);
 	// --- current character location: the hub is where you are now ---
@@ -2974,18 +2977,19 @@ function meltHeldGainFor(byType, tid, fees) {
 /* NPC reprocessing tax rate (0 to 0.05) at this hub, or 0 for a
    player structure (owner-set tax; we assume 0 and say so) or when
    no authenticated standings/owner are known. Rate = 5% minus
-   0.75% per standing point, floored at 0, using the higher of
-   personal and corporation standing with the station owner.
+   0.75% per standing point, floored at 0, using your personal
+   standing with the station owner (corporation standing, which the
+   game may use instead when higher, needs a corporation role).
    ESI returns modified standings, which already include the
    Connections bonus. */
 function reprocessTaxRate() {
 	if (state.hubIsUpwell || !state.stationOwner || !state.hasAuth) return 0;
-	// ESI standings are per corporation (agent and faction entries
-	// aside). The game uses the higher of personal and corporation
-	// standing with the owner; ESI exposes no separate personal
-	// corporation standing, so use the corporation standing we have.
-	// Clamp: negative standing cannot raise the rate above 5%, and
-	// 6.67+ brings it to 0.
+	// The character standings endpoint gives your personal standing
+	// with each NPC corporation. The game uses the higher of your
+	// personal and corporation standing with the owner; corporation
+	// standing needs a corporation role, so personal standing is used
+	// here. Clamp: negative standing cannot raise the rate above 5%,
+	// and 6.67+ brings it to 0.
 	const corp = state.standings.corp[state.stationOwner.corpId] || 0;
 	return Math.min(0.05, Math.max(0, 0.05 - 0.0075 * corp));
 }
