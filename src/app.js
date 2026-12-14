@@ -184,8 +184,7 @@ function pctFormatter(d) {
 }
 const fmtIsk = (n) =>
 	n == null || !isFinite(n) ? "—" : nfInt.format(Math.round(n)) + " ISK";
-const fmtPrice = (n) =>
-	n == null || !isFinite(n) ? "—" : nfPrice.format(n);
+const fmtPrice = (n) => (n == null || !isFinite(n) ? "—" : nfPrice.format(n));
 const fmtNum = (n) =>
 	n == null || !isFinite(n) ? "—" : nfInt.format(Math.round(n));
 const fmtPct = (n, d = 1) =>
@@ -376,7 +375,8 @@ function slotsAfterCancels() {
 	if (
 		_freesCache.byType === state.byType &&
 		_freesCache.openOrders === state.openOrders
-	) return _freesCache.value;
+	)
+		return _freesCache.value;
 	const fees = feesFor(state.hubIsUpwell);
 	const matCache = new Map();
 	const mySellByType = new Map();
@@ -400,8 +400,7 @@ function slotsAfterCancels() {
 			book.sells.filter((s) => !mySellIds.has(s.order_id)),
 			false,
 		);
-		const sellTargetExMe =
-			bestSellExMe != null ? undercut(bestSellExMe) : null;
+		const sellTargetExMe = bestSellExMe != null ? undercut(bestSellExMe) : null;
 		const myLowSell = mySells.length
 			? Math.min(...mySells.map((s) => s.price))
 			: null;
@@ -414,15 +413,13 @@ function slotsAfterCancels() {
 				: sellTargetExMe == null
 					? myLowSell
 					: Math.min(myLowSell, sellTargetExMe);
-		const net =
-			sellPriceForMe * (1 - fees.salesTax - fees.broker) - buyCost;
+		const net = sellPriceForMe * (1 - fees.salesTax - fees.broker) - buyCost;
 		const melt = reprocessValue(
 			{ typeId: o.type_id, fees },
 			state.byType,
 			matCache,
 		);
-		const meltNet =
-			melt && melt.portion === 1 ? melt.perUnit - buyCost : null;
+		const meltNet = melt && melt.portion === 1 ? melt.perUnit - buyCost : null;
 		if (net < 0 && !(meltNet != null && meltNet > 0)) frees++; // same test as the cancel step
 	}
 	const value = Math.min(total, freeNow + frees);
@@ -1287,10 +1284,7 @@ async function loadCorporationAssets(corpId) {
 	} catch (e) {
 		// 403 = no Director role (or scope); treat as unavailable, not a hard failure
 		if (e.status !== 403)
-			toast(
-				"Corporation assets unavailable: " + (e.message || e.status),
-				7000,
-			);
+			toast("Corporation assets unavailable: " + (e.message || e.status), 7000);
 		state.corpAssetsError =
 			e.status === 403
 				? "forbidden (needs Director role and esi-assets.read_corporation_assets.v1)"
@@ -1328,7 +1322,8 @@ function heldQtyIndexAtHub() {
 		if (a.location_id === state.hubId) add(a.type_id, a.quantity || 0, 0, 0);
 	for (const a of corpAssets) {
 		if (a.location_id !== state.hubId) continue;
-		if (a.location_flag === "CorpDeliveries") add(a.type_id, 0, 0, a.quantity || 0);
+		if (a.location_flag === "CorpDeliveries")
+			add(a.type_id, 0, 0, a.quantity || 0);
 		else add(a.type_id, 0, a.quantity || 0, 0);
 	}
 	heldIndexCache = { hubId: state.hubId, assets, corpAssets, map };
@@ -1494,8 +1489,7 @@ async function loadCharacterData() {
 				(openOrders) => {
 					state.openOrders = openOrders;
 					for (const o of openOrders) state.myTypes.add(o.type_id);
-					if (state.hasAuth && state.byType && !state.analyzing)
-						applyFilters();
+					if (state.hasAuth && state.byType && !state.analyzing) applyFilters();
 					return openOrders;
 				},
 			),
@@ -1936,11 +1930,15 @@ function prefilterCandidates(byType) {
 		const sellAsk = bestSell == null ? buyBid : undercut(bestSell);
 		const buyCost = buyBid * (1 + fees.broker);
 		const profitUnit =
-			bestSell == null ? -Infinity : sellAsk * (1 - fees.salesTax - fees.broker) - buyCost;
+			bestSell == null
+				? -Infinity
+				: sellAsk * (1 - fees.salesTax - fees.broker) - buyCost;
 		const mineOrHeld = myHubTypes.has(tid) || heldHubTypes.has(tid);
 		const meltGain = meltBuyGainFor(byType, tid, fees);
 		const meltHeldGain = mineOrHeld ? meltHeldGainFor(byType, tid, fees) : null;
-		const meltOk = (meltGain != null && meltGain > 0) || (meltHeldGain != null && meltHeldGain > 0);
+		const meltOk =
+			(meltGain != null && meltGain > 0) ||
+			(meltHeldGain != null && meltHeldGain > 0);
 		// Not a profit test: a row you hold or have an order on can still have
 		// a sell, reprice or cancel action even when the fresh-buy flip does
 		// not pay. Only a row with neither a paying flip nor your own
@@ -1948,7 +1946,13 @@ function prefilterCandidates(byType) {
 		// left out of the (expensive) history fetch. buildRows still decides
 		// with buildActions() whether a row is shown.
 		if (profitUnit <= 0 && !mineOrHeld && !meltOk) continue;
-		cand.push({ tid, profitUnit: meltOk ? Math.max(profitUnit, meltGain || 0, meltHeldGain || 0) : profitUnit, prio: mineOrHeld ? 1 : 0 });
+		cand.push({
+			tid,
+			profitUnit: meltOk
+				? Math.max(profitUnit, meltGain || 0, meltHeldGain || 0)
+				: profitUnit,
+			prio: mineOrHeld ? 1 : 0,
+		});
 	}
 	// History is fetched best-first, so if ESI rate limits stop the fetch
 	// early, the strongest candidates are the ones already ranked.
@@ -2218,7 +2222,11 @@ async function fetchHistoryInner(regionId, typeIds, onProgress) {
 				data: st,
 			});
 			out.set(tid, st);
-		} else if (fromMap && (fromMap.length || isFinite(fromMap.volDay)) && !(c && c.regionId === regionId))
+		} else if (
+			fromMap &&
+			(fromMap.length || isFinite(fromMap.volDay)) &&
+			!(c && c.regionId === regionId)
+		)
 			out.set(tid, fromMap); // no expiry record: keep this session's data. An expired record falls through and refetches
 		else if (!todoSeen.has(tid)) {
 			todoSeen.add(tid);
@@ -2281,7 +2289,10 @@ async function fetchHistoryInner(regionId, typeIds, onProgress) {
 		done++;
 		// Progress text at most every 200 ms or 250 items: writing it
 		// per item was a layout pass per item at high candidate counts.
-		if (onProgress && (done === total || done % 250 === 0 || Date.now() - lastProgressAt >= 200)) {
+		if (
+			onProgress &&
+			(done === total || done % 250 === 0 || Date.now() - lastProgressAt >= 200)
+		) {
 			lastProgressAt = Date.now();
 			onProgress(Math.min(done, total), total);
 		}
@@ -2352,14 +2363,11 @@ async function fetchMissingHistory(regionId, typeIds) {
 	renderTable();
 	$("exportBtn").disabled = true;
 	try {
-		const hist = await fetchHistory(
-			regionId,
-			missing,
-			(done, total) =>
-				progress(
-					0.72 + 0.16 * (total ? done / total : 1),
-					`Market history: ${done}/${total}…`,
-				),
+		const hist = await fetchHistory(regionId, missing, (done, total) =>
+			progress(
+				0.72 + 0.16 * (total ? done / total : 1),
+				`Market history: ${done}/${total}…`,
+			),
 		);
 		if (!state.byType) return;
 		for (const [tid, h] of hist) state.histMap.set(tid, h);
@@ -2567,8 +2575,8 @@ async function analyze() {
 	} catch (e) {
 		if (state.histPending) {
 			// History never finished loading: keep no actions on screen
-		// (the pending rows were cleared above). Leave the loading
-		// state too, so the table does not claim history is loading.
+			// (the pending rows were cleared above). Leave the loading
+			// state too, so the table does not claim history is loading.
 			state.histPending = false;
 			renderTable();
 		}
@@ -2747,11 +2755,17 @@ function buildRows(byType, hist) {
 		} else {
 			hs = histStats(h || []);
 			trend = trendOf(h || []);
-			sparkPts = compactHistory(h || []).slice(-30).map((x) => [x.date, x.average, x.volume]);
+			sparkPts = compactHistory(h || [])
+				.slice(-30)
+				.map((x) => [x.date, x.average, x.volume]);
 		}
 		const volDay = hs.volDay;
 		const avgDay =
-			hs.avgDay != null ? hs.avgDay : bestSell == null ? buyBid : (bestBuy + bestSell) / 2;
+			hs.avgDay != null
+				? hs.avgDay
+				: bestSell == null
+					? buyBid
+					: (bestBuy + bestSell) / 2;
 		const competition = book.buys.length + book.sells.length;
 		const capital = buyCost * Math.max(1, Math.min(volDay || 1, 50));
 		const mine = myOpenTypes.has(tid);
@@ -2966,18 +2980,40 @@ function daysOld(iso) {
    owner. Player structures set their own tax; we do not know it, so
    we assume 0% there and say so. */
 const ORE_SKILL_BY_GROUP = {
-	450: "complexOre", 451: "complexOre", 461: "complexOre",
-	452: "variegatedOre", 453: "variegatedOre", 467: "variegatedOre",
-	454: "coherentOre", 455: "coherentOre", 456: "coherentOre",
-	457: "coherentOre", 469: "coherentOre",
-	458: "simpleOre", 459: "simpleOre", 460: "simpleOre", 462: "simpleOre",
-	4513: "simpleOre", 4514: "coherentOre", 4515: "complexOre",
-	4516: "complexOre", 4029: "abyssalOre", 4030: "abyssalOre",
-	4031: "abyssalOre", 4915: "erraticOre", 468: "mercoxit",
-	4755: "variegatedOre", 4756: "coherentOre", 4757: "complexOre",
-	4758: "complexOre", 4759: "coherentOre",
-	1884: "moonUbiquitous", 1920: "moonCommon", 1921: "moonUncommon",
-	1922: "moonRare", 1923: "moonExceptional",
+	450: "complexOre",
+	451: "complexOre",
+	461: "complexOre",
+	452: "variegatedOre",
+	453: "variegatedOre",
+	467: "variegatedOre",
+	454: "coherentOre",
+	455: "coherentOre",
+	456: "coherentOre",
+	457: "coherentOre",
+	469: "coherentOre",
+	458: "simpleOre",
+	459: "simpleOre",
+	460: "simpleOre",
+	462: "simpleOre",
+	4513: "simpleOre",
+	4514: "coherentOre",
+	4515: "complexOre",
+	4516: "complexOre",
+	4029: "abyssalOre",
+	4030: "abyssalOre",
+	4031: "abyssalOre",
+	4915: "erraticOre",
+	468: "mercoxit",
+	4755: "variegatedOre",
+	4756: "coherentOre",
+	4757: "complexOre",
+	4758: "complexOre",
+	4759: "coherentOre",
+	1884: "moonUbiquitous",
+	1920: "moonCommon",
+	1921: "moonUncommon",
+	1922: "moonRare",
+	1923: "moonExceptional",
 };
 const ICE_GROUP = 465;
 let reprocLoadSeq = 0;
@@ -3038,26 +3074,31 @@ async function loadReprocessing(byType) {
 					? "iceProcessing"
 					: null;
 			const name = state.names.get(tid) || rec.name?.en || "";
-			const portion = /^batch compressed /i.test(name) ? 1 : rec.portionSize || 1;
+			const portion = /^batch compressed /i.test(name)
+				? 1
+				: rec.portionSize || 1;
 			const y = reprocYield(skillKey);
 			let perUnit = 0;
 			let ok = true;
 			for (const m of mats) {
 				const net = matSrcOk(m.materialTypeID);
-				if (net == null) { ok = false; break; }
+				if (net == null) {
+					ok = false;
+					break;
+				}
 				perUnit += ((m.quantity || 0) / portion) * y * net;
 			}
 			if (!ok || !(perUnit > 0)) continue;
-			perUnit = Math.max(0, perUnit - reprocessTaxPerUnit({ materials: mats, portion }, y, perUnit));
+			perUnit = Math.max(
+				0,
+				perUnit - reprocessTaxPerUnit({ materials: mats, portion }, y, perUnit),
+			);
 			const bb = bestOf(book.buys, true);
 			if (bb == null) continue;
 			const bs = bestOf(book.sells, false);
 			const buyCost = overbid(bb) * (1 + fees0.broker);
 			const sellNet = bs == null ? null : undercut(bs) * feeFactor;
-			if (
-				perUnit > buyCost ||
-				(sellNet != null && perUnit > sellNet)
-			)
+			if (perUnit > buyCost || (sellNet != null && perUnit > sellNet))
 				wanted.add(tid);
 		}
 		const info = new Map();
@@ -3068,7 +3109,9 @@ async function loadReprocessing(byType) {
 			const rec = typeById.get(tid);
 			if (!rec) continue;
 			const name = state.names.get(tid) || rec.name?.en || "";
-			const portion = /^batch compressed /i.test(name) ? 1 : rec.portionSize || 1;
+			const portion = /^batch compressed /i.test(name)
+				? 1
+				: rec.portionSize || 1;
 			const skillKey = ORE_SKILL_BY_GROUP[rec.groupID]
 				? ORE_SKILL_BY_GROUP[rec.groupID]
 				: rec.groupID === ICE_GROUP
@@ -3102,7 +3145,8 @@ function meltBuyGainFor(byType, tid, fees) {
 		const mb = byType.get(m.materialTypeID);
 		const best = mb ? bestOf(mb.sells, false) : null;
 		if (best == null || !(best > 0)) return null;
-		perUnit += ((m.quantity || 0) / info.portion) * y * undercut(best) * feeFactor;
+		perUnit +=
+			((m.quantity || 0) / info.portion) * y * undercut(best) * feeFactor;
 	}
 	perUnit = Math.max(0, perUnit - reprocessTaxPerUnit(info, y, perUnit));
 	return perUnit - overbid(bb) * (1 + fees.broker);
@@ -3120,7 +3164,8 @@ function meltHeldGainFor(byType, tid, fees) {
 		const mb = byType.get(m.materialTypeID);
 		const best = mb ? bestOf(mb.sells, false) : null;
 		if (best == null || !(best > 0)) return null;
-		perUnit += ((m.quantity || 0) / info.portion) * y * undercut(best) * feeFactor;
+		perUnit +=
+			((m.quantity || 0) / info.portion) * y * undercut(best) * feeFactor;
 	}
 	perUnit = Math.max(0, perUnit - reprocessTaxPerUnit(info, y, perUnit));
 	return perUnit - undercut(bs) * feeFactor;
@@ -3171,7 +3216,10 @@ function reprocessTaxPerUnit(info, y, perUnitGrossSellNet) {
 	let ok = true;
 	for (const m of info.materials) {
 		const adj = state.adjPrices && state.adjPrices.get(m.materialTypeID);
-		if (adj == null || !(adj > 0)) { ok = false; break; }
+		if (adj == null || !(adj > 0)) {
+			ok = false;
+			break;
+		}
 		adjValue += ((m.quantity || 0) / info.portion) * y * adj;
 	}
 	if (!ok) adjValue = perUnitGrossSellNet;
@@ -3186,7 +3234,9 @@ function reprocYield(skillKey) {
 		return Number.isFinite(v) && v > 0 ? v : fallback;
 	};
 	if (!skillKey)
-		return 0.5 * (1 + (bonus("scrapmetal", 2) / 100) * skillLvl(SKILL.scrapmetal)); // scrap: max 55%
+		return (
+			0.5 * (1 + (bonus("scrapmetal", 2) / 100) * skillLvl(SKILL.scrapmetal))
+		); // scrap: max 55%
 	const oreSkill = skillLvl(SKILL[skillKey] || 0);
 	return (
 		0.5 *
@@ -3349,11 +3399,13 @@ function qtyWithinCash(r, kind, qty, price, cash) {
 	if (kind === "sell") {
 		if (cash < minFee) return 0; // cannot pay even the flat fee
 		const qPct = Math.floor(cash / (price * F.broker));
-		if (qPct * price > vStar) q = qPct; // percent region answer
+		if (qPct * price > vStar)
+			q = qPct; // percent region answer
 		else q = Math.min(qKink, qty); // flat region: fee is minFee <= cash
 	} else if (kind === "buy") {
 		const qPct = Math.floor(cash / (price * (1 + F.broker)));
-		if (qPct * price > vStar) q = qPct; // percent region answer
+		if (qPct * price > vStar)
+			q = qPct; // percent region answer
 		else {
 			// flat region: q*price + minFee <= cash, and q within the kink
 			q = Math.min(Math.floor((cash - minFee) / price), qKink, qty);
@@ -3367,7 +3419,8 @@ function qtyWithinCash(r, kind, qty, price, cash) {
 	// the checks above are exact for integer q, so this runs at most
 	// once and cannot freeze the page.
 	if (actionUpfrontCost(r, { kind, qty: q, price }) > cash) q--;
-	else if (q < qty && actionUpfrontCost(r, { kind, qty: q + 1, price }) <= cash) q++;
+	else if (q < qty && actionUpfrontCost(r, { kind, qty: q + 1, price }) <= cash)
+		q++;
 	return q > 0 ? q : 0;
 }
 
@@ -3422,9 +3475,7 @@ function applyCapitalBudget(rows) {
 	const ranks = new Map(
 		rows.map((r) => [
 			r,
-			stepsOf.get(r).length
-				? Math.min(...stepsOf.get(r).map(stepPriority))
-				: 6,
+			stepsOf.get(r).length ? Math.min(...stepsOf.get(r).map(stepPriority)) : 6,
 		]),
 	);
 	const ordered = [...rows].sort((a, b) => sellFirstCmp(a, b, ranks));
@@ -3437,7 +3488,7 @@ function applyCapitalBudget(rows) {
 		if (!r._unaffordSteps) r._unaffordSteps = new Set();
 		return r._unaffordSteps;
 	};
-		// Pass 1 (tier 0): buy-to-melt steps, shown first. Pass 2 (tiers
+	// Pass 1 (tier 0): buy-to-melt steps, shown first. Pass 2 (tiers
 	// 1-3): cash-freeing steps — melts of held stock, sells, sell reprices
 	// and cancels — across every row. Pass 3 (tiers 4-5): buy reprices,
 	// then fresh buys, sized only with the wallet left after passes 1-2.
@@ -3448,9 +3499,9 @@ function applyCapitalBudget(rows) {
 	// reserve); reprice steps draw on remaining (the full wallet).
 	for (const tier of [0, 1, 2, 3, 4, 5]) {
 		for (const r of ordered) {
-			const rawSteps = stepsOf.get(r).filter(
-				(a) => stepPriority(a) === tier && a.kind !== "wait",
-			);
+			const rawSteps = stepsOf
+				.get(r)
+				.filter((a) => stepPriority(a) === tier && a.kind !== "wait");
 			for (const a of rawSteps) {
 				if (a.kind === "buy" || (a.kind === "reprocess" && a.buyToMelt)) {
 					let q = qtyWithinCash(r, "buy", a.qty, a.price, tradeRemaining);
@@ -3649,8 +3700,7 @@ function buildActions(r) {
 	for (const o of r.myBuyOrders) {
 		const buyCost = o.price * (1 + r.fees.broker);
 		const net =
-			r.sellPriceForMe * (1 - r.fees.salesTax - r.fees.broker) -
-			buyCost;
+			r.sellPriceForMe * (1 - r.fees.salesTax - r.fees.broker) - buyCost;
 		const meltNet =
 			r.reprocess && r.reprocess.portion === 1
 				? r.reprocess.perUnit - buyCost
@@ -3736,13 +3786,24 @@ function buildActions(r) {
 		const hasSell = r.bestSell != null;
 		const sellPays = hasSell && unitNet > 0;
 		const meltPays = r.reprocess && r.reprocess.perUnit - unitCost > 0;
-		if (qty > 0 && meltPays && (!sellPays || r.reprocess.perUnit - unitCost > unitNet) && !aboveAvg(r, r.buyPriceForMe) && !buyFarBelowAvg(r, r.buyPriceForMe)) {
+		if (
+			qty > 0 &&
+			meltPays &&
+			(!sellPays || r.reprocess.perUnit - unitCost > unitNet) &&
+			!aboveAvg(r, r.buyPriceForMe) &&
+			!buyFarBelowAvg(r, r.buyPriceForMe)
+		) {
 			// Buy before reprocessing. If selling as-is also pays, the
 			// text says so; the buy step stays the comparison, not a
 			// second order to place.
 			const rp = r.reprocess;
 			const meltUnitGain = rp.perUnit - unitCost;
-const taxTxt = rp.taxRate > 0 ? ` Reprocessing tax here: ${fmtPct(rp.taxRate, 2)} of the melt value (${fmtIsk(rp.taxPerUnit)} per unit${rp.taxKnown ? "" : ", estimated from sell prices"}).` : state.hubIsUpwell ? ` Player-structure reprocessing tax is set by the owner; assumed 0% here.` : "";
+			const taxTxt =
+				rp.taxRate > 0
+					? ` Reprocessing tax here: ${fmtPct(rp.taxRate, 2)} of the melt value (${fmtIsk(rp.taxPerUnit)} per unit${rp.taxKnown ? "" : ", estimated from sell prices"}).`
+					: state.hubIsUpwell
+						? ` Player-structure reprocessing tax is set by the owner; assumed 0% here.`
+						: "";
 			const outTxt = rp.list
 				.map((m) => `${fmNum2(m.qtyPerUnit * qty)} ${m.name}`)
 				.join(", ");
@@ -3756,7 +3817,12 @@ const taxTxt = rp.taxRate > 0 ? ` Reprocessing tax here: ${fmtPct(rp.taxRate, 2)
 				list: rp.list.map((m) => ({ ...m, qty: m.qtyPerUnit * qty })),
 				gain: meltUnitGain * qty,
 			});
-		} else if (qty > 0 && sellPays && !aboveAvg(r, r.buyPriceForMe) && !buyFarBelowAvg(r, r.buyPriceForMe)) {
+		} else if (
+			qty > 0 &&
+			sellPays &&
+			!aboveAvg(r, r.buyPriceForMe) &&
+			!buyFarBelowAvg(r, r.buyPriceForMe)
+		) {
 			steps.push({
 				kind: "buy",
 				qty,
@@ -3782,7 +3848,12 @@ const taxTxt = rp.taxRate > 0 ? ` Reprocessing tax here: ${fmtPct(rp.taxRate, 2)
 	// join it only when the game asks for more. A new sell order also
 	// needs a free slot. Both are shown when melt pays more; pick one
 	// for a given unit, do not do both with the same unit.
-	if (r.heldHubQty > 0 && !r.mySellOrders.length && r.bestSell != null && sellSlotOk) {
+	if (
+		r.heldHubQty > 0 &&
+		!r.mySellOrders.length &&
+		r.bestSell != null &&
+		sellSlotOk
+	) {
 		const netUnit = r.sellPriceForMe * (1 - r.fees.salesTax - r.fees.broker);
 		// Units whose broker fee the wallet can pay now, also held down by
 		// the shared-wallet split in applyCapitalBudget.
@@ -3809,16 +3880,22 @@ const taxTxt = rp.taxRate > 0 ? ` Reprocessing tax here: ${fmtPct(rp.taxRate, 2)
 		const outTxt = rp.list
 			.map((m) => `${fmNum2(m.qtyPerUnit * qty)} ${m.name}`)
 			.join(", ");
-		const taxTxt = rp.taxRate > 0 ? ` Reprocessing tax here: ${fmtPct(rp.taxRate, 2)} of the melt value (${fmtIsk(rp.taxPerUnit)} per unit${rp.taxKnown ? "" : ", estimated from sell prices"}).` : state.hubIsUpwell ? ` Player-structure reprocessing tax is set by the owner; assumed 0% here.` : "";
-		if (qty > 0) steps.push({
-			kind: "reprocess",
-			qty,
-			price: rp.perUnit,
-			short: `+${fmtIsk(rp.gainHeld * qty)} more`,
-			text: `Reprocess ${fmtNum(qty)} you hold here instead of selling as-is: you get ${outTxt}, worth ${fmtIsk(rp.perUnit * qty)} after fees and reprocessing tax at ${fmtPct(rp.yieldPct / 100, 0)} yield, ${fmtIsk(rp.gainHeld)} more per unit than selling for ${fmtIsk(rp.netPerUnit)} each.${taxTxt} (Yield assumes a 50% base: a plain station, or an Upwell structure with no rig counted.)`,
-			list: rp.list.map((m) => ({ ...m, qty: m.qtyPerUnit * qty })),
-			gain: rp.gainHeld * qty,
-		});
+		const taxTxt =
+			rp.taxRate > 0
+				? ` Reprocessing tax here: ${fmtPct(rp.taxRate, 2)} of the melt value (${fmtIsk(rp.taxPerUnit)} per unit${rp.taxKnown ? "" : ", estimated from sell prices"}).`
+				: state.hubIsUpwell
+					? ` Player-structure reprocessing tax is set by the owner; assumed 0% here.`
+					: "";
+		if (qty > 0)
+			steps.push({
+				kind: "reprocess",
+				qty,
+				price: rp.perUnit,
+				short: `+${fmtIsk(rp.gainHeld * qty)} more`,
+				text: `Reprocess ${fmtNum(qty)} you hold here instead of selling as-is: you get ${outTxt}, worth ${fmtIsk(rp.perUnit * qty)} after fees and reprocessing tax at ${fmtPct(rp.yieldPct / 100, 0)} yield, ${fmtIsk(rp.gainHeld)} more per unit than selling for ${fmtIsk(rp.netPerUnit)} each.${taxTxt} (Yield assumes a 50% base: a plain station, or an Upwell structure with no rig counted.)`,
+				list: rp.list.map((m) => ({ ...m, qty: m.qtyPerUnit * qty })),
+				gain: rp.gainHeld * qty,
+			});
 	}
 	for (const o of r.mySellOrders) {
 		if (
@@ -3993,9 +4070,7 @@ function renderTable() {
 			);
 		if (r.heldHubQty > 0) myNote.push("in hangar ×" + fmtNum(r.heldHubQty));
 		if (r.corpDeliveryQty > 0)
-			myNote.push(
-				"in corp deliveries ×" + fmtNum(r.corpDeliveryQty),
-			);
+			myNote.push("in corp deliveries ×" + fmtNum(r.corpDeliveryQty));
 		sub.textContent = myNote.join(" · ");
 		item.appendChild(sub);
 		tr.appendChild(item);
@@ -4004,18 +4079,18 @@ function renderTable() {
 		const actBox = el("div", "actsteps");
 		actsSteps.forEach((a) => {
 			const isStatic = a.kind === "wait";
-			const line = el(
-				isStatic ? "div" : "button",
-				"actstep " + a.kind,
-			);
+			const line = el(isStatic ? "div" : "button", "actstep " + a.kind);
 			if (!isStatic) line.type = "button";
 			const short = actionShort(a);
 			line.title =
 				isStatic || a.kind === "reprocess"
 					? a.text +
-							(a.kind === "reprocess"
-								? " — " + (a.buyToMelt ? "Click to copy the buy price and open the item in game." : "Click to copy what you get back.")
-								: "")
+						(a.kind === "reprocess"
+							? " — " +
+								(a.buyToMelt
+									? "Click to copy the buy price and open the item in game."
+									: "Click to copy what you get back.")
+							: "")
 					: a.text +
 						" — Copy " +
 						fmtPriceCopy(a.price) +
@@ -4024,11 +4099,7 @@ function renderTable() {
 						" in your in-game market window";
 			line.setAttribute("aria-label", line.title);
 			if (!isStatic) line.onclick = () => onActionClick(r, a);
-			const verb = el(
-				"span",
-				"actverb " + a.kind,
-				actionVerb(a),
-			);
+			const verb = el("span", "actverb " + a.kind, actionVerb(a));
 			const detail = el("span", "actdetail", short);
 			line.appendChild(verb);
 			line.appendChild(detail);
@@ -4141,7 +4212,9 @@ async function onActionClick(r, a) {
 			.join("\n");
 		const copied = await copyText(txt);
 		toast(
-			(copied ? "Copied what you get back from " + r.name + ": " : "You get back: ") +
+			(copied
+				? "Copied what you get back from " + r.name + ": "
+				: "You get back: ") +
 				txt.split("\n").join(", ") +
 				". Sell the materials at this hub after you melt.",
 			9000,
@@ -4203,10 +4276,7 @@ function copyPrices(r) {
 		return;
 	}
 	const stepsTxt = acts
-		.map(
-			(a, i) =>
-				`${i + 1}. ${actionVerb(a)}: ${a.text}`,
-		)
+		.map((a, i) => `${i + 1}. ${actionVerb(a)}: ${a.text}`)
 		.join("\n");
 	const txt = `${r.name} (${r.typeId}) @ ${state.hubName || state.hubId}\nDo this:\n${stepsTxt}\nEst. profit/unit after fees: ${fmtIsk(r.profitUnit)} (${fmtPct(r.margin, 1)}) · vol/day ${fmtNum(r.volDay)}`;
 	const done = () => toast("Copied actions for " + r.name);
@@ -4244,7 +4314,9 @@ function showDetail(r) {
 		.filter((t) => t.type_id === r.typeId && !t.is_buy)
 		.slice(0, 5);
 	const custody = state.assets.filter((a) => a.type_id === r.typeId);
-	const corpCustody = (state.corpAssets || []).filter((a) => a.type_id === r.typeId);
+	const corpCustody = (state.corpAssets || []).filter(
+		(a) => a.type_id === r.typeId,
+	);
 	const buyCostUnit = r.buyBid * (1 + fees.broker);
 	const sellFeesUnit = r.sellAsk * (fees.salesTax + fees.broker);
 	const relistCost = (amt) =>
@@ -4318,8 +4390,8 @@ function showDetail(r) {
 								a.kind === "wait"
 									? `<div class="actstep ${a.kind}" title="${esc(a.text)}"><span class="actverb ${a.kind}">${actionVerb(a)}</span> ${esc(a.text)}</div>`
 									: a.kind === "reprocess"
-									? `<button type="button" class="actstep ${a.kind}" data-act="${i}" title="${esc(a.text)} ${a.buyToMelt ? "Click to copy the buy price and open the item." : "Click to copy what you get back."}"><span class="actverb ${a.kind}">${actionVerb(a)}</span> ${esc(a.text)}</button>`
-									: `<button type="button" class="actstep ${a.kind}" data-act="${i}" title="Copy ${fmtPriceCopy(a.price)} ISK and open ${esc(r.name)} in your in-game market window"><span class="actverb ${a.kind}">${actionVerb(a)}</span> ${esc(a.text)}</button>`,
+										? `<button type="button" class="actstep ${a.kind}" data-act="${i}" title="${esc(a.text)} ${a.buyToMelt ? "Click to copy the buy price and open the item." : "Click to copy what you get back."}"><span class="actverb ${a.kind}">${actionVerb(a)}</span> ${esc(a.text)}</button>`
+										: `<button type="button" class="actstep ${a.kind}" data-act="${i}" title="Copy ${fmtPriceCopy(a.price)} ISK and open ${esc(r.name)} in your in-game market window"><span class="actverb ${a.kind}">${actionVerb(a)}</span> ${esc(a.text)}</button>`,
 							)
 							.join("")
 					: '<p class="muted small">No action you can perform right now for this item.</p>'
@@ -4398,7 +4470,9 @@ function drawSpark(cv, hist) {
 	c.scale(dpr, dpr);
 	const pts = Array.isArray(hist[0])
 		? hist.map((a) => ({ x: a[0], y: a[1] || 0, v: a[2] || 0 }))
-		: hist.slice(-30).map((x) => ({ x: x.date, y: x.average || 0, v: x.volume || 0 }));
+		: hist
+				.slice(-30)
+				.map((x) => ({ x: x.date, y: x.average || 0, v: x.volume || 0 }));
 	const ys = pts.map((p) => p.y),
 		min = Math.min(...ys),
 		max = Math.max(...ys),
@@ -4432,10 +4506,16 @@ function exportCsv() {
 			r.typeId,
 			'"' + r.name.replace(/"/g, '""') + '"',
 			'"' + (r.actionText || "").replace(/"/g, '""') + '"',
-			aboveAvg(r, r.buyPriceForMe) || buyFarBelowAvg(r, r.buyPriceForMe) ? 0 : r.buyQtyPlan,
-			aboveAvg(r, r.buyPriceForMe) || buyFarBelowAvg(r, r.buyPriceForMe) ? "" : r.buyPriceForMe,
-				belowAvg(r, r.sellPriceForMe) || r.bestSell == null ? 0 : r.sellQtyPlan,
-				belowAvg(r, r.sellPriceForMe) || r.bestSell == null ? "" : r.sellPriceForMe,
+			aboveAvg(r, r.buyPriceForMe) || buyFarBelowAvg(r, r.buyPriceForMe)
+				? 0
+				: r.buyQtyPlan,
+			aboveAvg(r, r.buyPriceForMe) || buyFarBelowAvg(r, r.buyPriceForMe)
+				? ""
+				: r.buyPriceForMe,
+			belowAvg(r, r.sellPriceForMe) || r.bestSell == null ? 0 : r.sellQtyPlan,
+			belowAvg(r, r.sellPriceForMe) || r.bestSell == null
+				? ""
+				: r.sellPriceForMe,
 			r.bestBuy,
 			aboveAvg(r, r.buyBid) || buyFarBelowAvg(r, r.buyBid) ? "" : r.buyBid,
 			r.bestSell,
@@ -4447,11 +4527,16 @@ function exportCsv() {
 			fmtPlain(r.capital, 0),
 			r.competition,
 			r.trend,
-							r.held ? 1 : 0,
-				r.mine ? 1 : 0,
-				r.reprocess ? fmtPlain(r.reprocess.perUnit, 2) : "",
-								r.reprocess ? fmtPlain(r.heldHubQty > 0 ? r.reprocess.gainHeld : r.reprocess.gainBuy, 2) : "",
-				r.reprocess ? fmtPlain(r.reprocess.yieldPct, 1) : "",
+			r.held ? 1 : 0,
+			r.mine ? 1 : 0,
+			r.reprocess ? fmtPlain(r.reprocess.perUnit, 2) : "",
+			r.reprocess
+				? fmtPlain(
+						r.heldHubQty > 0 ? r.reprocess.gainHeld : r.reprocess.gainBuy,
+						2,
+					)
+				: "",
+			r.reprocess ? fmtPlain(r.reprocess.yieldPct, 1) : "",
 		].join(","),
 	);
 	const blob = new Blob([[head, ...lines].join("\n")], { type: "text/csv" });
@@ -4498,7 +4583,7 @@ function bind() {
 				[
 					...state.openOrders.map((o) => o.type_id),
 					...state.assets.map((a) => a.type_id),
-				...(state.corpAssets || []).map((a) => a.type_id),
+					...(state.corpAssets || []).map((a) => a.type_id),
 					state.hubId,
 				],
 				(done, total) =>
