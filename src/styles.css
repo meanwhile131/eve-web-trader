@@ -652,6 +652,22 @@ td.doaction {
 	color: #fff;
 	overflow-wrap: anywhere;
 }
+.dlg-head {
+	margin-top: 0;
+}
+.dlg-head img {
+	vertical-align: middle;
+	border-radius: 6px;
+}
+.dlg-head strong {
+	font-size: 1.1rem;
+}
+.kv dd.pos {
+	color: var(--ok);
+}
+.kv dd.neg {
+	color: var(--bad);
+}
 button.actstep {
 	width: 100%;
 }

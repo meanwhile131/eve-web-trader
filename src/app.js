@@ -189,14 +189,6 @@ const fmtNum = (n) =>
 	n == null || !isFinite(n) ? "—" : nfInt.format(Math.round(n));
 const fmtPct = (n, d = 1) =>
 	n == null || !isFinite(n) ? "—" : pctFormatter(d).format(n);
-const esc = (s) =>
-	String(s ?? "").replace(
-		/[&<>"']/g,
-		(c) =>
-			({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
-				c
-			],
-	);
 let toastTimer = 0;
 function toast(msg, ms = 4200) {
 	const t = $("toast");
@@ -4072,168 +4064,154 @@ const COLS = [
 ];
 function buildHead() {
 	const tr = $("theadRow");
-	tr.innerHTML = "";
-	for (const c of COLS) {
-		const th = el("th", c.num ? "num" : "");
-		th.scope = "col";
-		if (c.sortable) {
-			const b = el(
-				"button",
-				"",
+	[...tr.children].forEach((th, i) => {
+		const c = COLS[i];
+		if (!c) return;
+		const b = th.querySelector("button");
+		if (b) {
+			b.textContent =
 				c.label +
-					(state.sortKey === c.key ? (state.sortDir === 1 ? " ▲" : " ▼") : ""),
-			);
-			b.type = "button";
+				(state.sortKey === c.key ? (state.sortDir === 1 ? " ▲" : " ▼") : "");
 			b.setAttribute("aria-label", "Sort by " + c.label);
-			b.onclick = () => {
-				if (state.sortKey === c.key)
-					state.sortDir = state.sortDir === 1 ? -1 : 1;
-				else {
-					state.sortKey = c.key;
-					state.sortDir = -1;
-				}
-				state.rows.sort((a, b2) => {
-					const av = a[state.sortKey],
-						bv = b2[state.sortKey];
-					return (
-						(av < bv ? -1 : av > bv ? 1 : 0) * (state.sortDir === 1 ? 1 : -1)
-					);
-				});
-				buildHead();
-				renderTable();
-			};
-			th.appendChild(b);
+			if (!b.dataset.bound) {
+				b.dataset.bound = "1";
+				b.onclick = () => {
+					if (state.sortKey === c.key)
+						state.sortDir = state.sortDir === 1 ? -1 : 1;
+					else {
+						state.sortKey = c.key;
+						state.sortDir = -1;
+					}
+					state.rows.sort((a, b2) => {
+						const av = a[state.sortKey],
+							bv = b2[state.sortKey];
+						return (
+							(av < bv ? -1 : av > bv ? 1 : 0) * (state.sortDir === 1 ? 1 : -1)
+						);
+					});
+					buildHead();
+					renderTable();
+				};
+			}
 		} else th.textContent = c.label;
-		if (state.sortKey === c.key)
+		if (c.sortable && state.sortKey === c.key)
 			th.setAttribute(
 				"aria-sort",
 				state.sortDir === 1 ? "ascending" : "descending",
 			);
-		tr.appendChild(th);
+		else th.removeAttribute("aria-sort");
+	});
+}
+function emptyRow(text) {
+	const tr = $("emptyRowTpl").content.firstElementChild.cloneNode(true);
+	tr.querySelector("td").textContent = text;
+	return tr;
+}
+function makeActionStep(a, r, mode) {
+	const isStatic = a.kind === "wait";
+	const line = el(isStatic ? "div" : "button", "actstep " + a.kind);
+	if (!isStatic) {
+		line.type = "button";
+		line.onclick = () => onActionClick(r, a);
 	}
+	line.appendChild(el("span", "actverb " + a.kind, actionVerb(a)));
+	if (mode === "dlg") {
+		line.appendChild(document.createTextNode(" " + a.text));
+		line.title =
+			a.kind === "wait"
+				? a.text
+				: a.kind === "reprocess"
+					? a.text +
+						" " +
+						(a.buyToMelt
+							? "Click to copy the buy price and open the item."
+							: "Click to copy what you get back.")
+					: "Copy " +
+						fmtPriceCopy(a.price) +
+						" ISK and open " +
+						r.name +
+						" in your in-game market window";
+	} else {
+		line.appendChild(el("span", "actdetail", actionShort(a)));
+		line.title =
+			isStatic || a.kind === "reprocess"
+				? a.text +
+					(a.kind === "reprocess"
+						? " — " +
+							(a.buyToMelt
+								? "Click to copy the buy price and open the item in game."
+								: "Click to copy what you get back.")
+						: "")
+				: a.text +
+					" — Copy " +
+					fmtPriceCopy(a.price) +
+					" ISK and open " +
+					r.name +
+					" in your in-game market window";
+	}
+	line.setAttribute("aria-label", line.title);
+	return line;
 }
 function renderTable() {
 	const tb = $("actionsBody");
-	tb.innerHTML = "";
+	tb.replaceChildren();
 	// While market history is still loading, show no actions: rows
 	// built from stored or partial history would change once the
 	// missing history arrives.
 	if (state.histPending) {
 		$("actionsSub").textContent = "";
-		const tr = el("tr");
-		const td = el("td", "empty", "Loading market history…");
-		td.colSpan = 3;
-		tr.appendChild(td);
-		tb.appendChild(tr);
+		tb.appendChild(emptyRow("Loading market history…"));
 		return;
 	}
 	$("actionsSub").textContent = state.rows.length
 		? `— ${state.rows.length} item(s) at ${state.hubName || state.hubId}`
 		: "";
 	if (!state.rows.length) {
-		const tr = el("tr");
-		const td = el(
-			"td",
-			"empty",
-			state.hasAuth && state.docked === true
-				? "No action you can do now at this hub: a buy needs a free slot, enough ISK for 1 unit and a price that pays after your fees; a sell needs stock here; a reprice or cancel needs one of your orders here. Nothing is hidden — there is just nothing to do."
-				: "No actions to show. Connect with a token and dock at a station or structure — only actions you can perform now are listed.",
+		tb.appendChild(
+			emptyRow(
+				state.hasAuth && state.docked === true
+					? "No action you can do now at this hub: a buy needs a free slot, enough ISK for 1 unit and a price that pays after your fees; a sell needs stock here; a reprice or cancel needs one of your orders here. Nothing is hidden — there is just nothing to do."
+					: "No actions to show. Connect with a token and dock at a station or structure — only actions you can perform now are listed.",
+			),
 		);
-		td.colSpan = 3;
-		tr.appendChild(td);
-		tb.appendChild(tr);
 		return;
 	}
 	const frag = document.createDocumentFragment();
 	for (const r of state.rows) {
-		const tr = el("tr");
-		const item = el("td", "itemcol");
-		const wrap = el("div", "itemcell");
-		const img = el("img");
-		img.loading = "lazy";
-		img.alt = "";
+		const tr = $("rowTpl").content.firstElementChild.cloneNode(true);
+		const img = tr.querySelector(".itemcell img");
 		img.src = `https://images.evetech.net/types/${r.typeId}/icon?size=32`;
 		img.onerror = () => {
 			img.style.visibility = "hidden";
 		};
-		wrap.appendChild(img);
-		const nm = el("div");
-		nm.innerHTML = `<span class="nm"></span> `;
-		nm.querySelector(".nm").textContent = r.name;
-		if (r.mine) nm.appendChild(el("span", "badge mine", "your order"));
-		else if (r.held) nm.appendChild(el("span", "badge", "you hold"));
-		if (state.hubIsUpwell) nm.appendChild(el("span", "badge upwell", "upwell"));
-		if (r.wideSpread) nm.appendChild(el("span", "badge stale", "wide spread"));
-		wrap.appendChild(nm);
-		item.appendChild(wrap);
-		const sub = el("div", "itemsub");
+		tr.querySelector(".nm").textContent = r.name;
+		tr.querySelector(".badge.mine").hidden = !r.mine;
+		tr.querySelector(".badge.hold").hidden = r.mine || !r.held;
+		tr.querySelector(".badge.upwell").hidden = !state.hubIsUpwell;
+		tr.querySelector(".badge.stale").hidden = !r.wideSpread;
 		const myNote = [];
 		if (r.myBuyOrders.length)
 			myNote.push(
 				"your buy " +
 					fmtIsk(Math.max(...r.myBuyOrders.map((o) => o.price))) +
 					" ×" +
-					fmtNum(r.myBuyOrders.reduce((s, o) => s + o.volume_remain, 0)),
+					fmtNum(r.myBuyOrders.reduce((sg, o) => sg + o.volume_remain, 0)),
 			);
 		if (r.mySellOrders.length)
 			myNote.push(
 				"your sell " +
 					fmtIsk(Math.min(...r.mySellOrders.map((o) => o.price))) +
 					" ×" +
-					fmtNum(r.mySellOrders.reduce((s, o) => s + o.volume_remain, 0)),
+					fmtNum(r.mySellOrders.reduce((sg, o) => sg + o.volume_remain, 0)),
 			);
 		if (r.heldHubQty > 0) myNote.push("in hangar ×" + fmtNum(r.heldHubQty));
 		if (r.corpDeliveryQty > 0)
 			myNote.push("in corp deliveries ×" + fmtNum(r.corpDeliveryQty));
-		sub.textContent = myNote.join(" · ");
-		item.appendChild(sub);
-		tr.appendChild(item);
-		const actsSteps = buildActions(r);
-		const actTd = el("td", "doaction");
-		const actBox = el("div", "actsteps");
-		actsSteps.forEach((a) => {
-			const isStatic = a.kind === "wait";
-			const line = el(isStatic ? "div" : "button", "actstep " + a.kind);
-			if (!isStatic) line.type = "button";
-			const short = actionShort(a);
-			line.title =
-				isStatic || a.kind === "reprocess"
-					? a.text +
-						(a.kind === "reprocess"
-							? " — " +
-								(a.buyToMelt
-									? "Click to copy the buy price and open the item in game."
-									: "Click to copy what you get back.")
-							: "")
-					: a.text +
-						" — Copy " +
-						fmtPriceCopy(a.price) +
-						" ISK and open " +
-						r.name +
-						" in your in-game market window";
-			line.setAttribute("aria-label", line.title);
-			if (!isStatic) line.onclick = () => onActionClick(r, a);
-			const verb = el("span", "actverb " + a.kind, actionVerb(a));
-			const detail = el("span", "actdetail", short);
-			line.appendChild(verb);
-			line.appendChild(detail);
-			actBox.appendChild(line);
-		});
-		actTd.appendChild(actBox);
-		tr.appendChild(actTd);
-		const atd = el("td", "rowact");
-		const acts = el("div", "actbtns");
-		const mk = (label, fn, title) => {
-			const b = el("button", "btn mini", label);
-			b.type = "button";
-			b.title = title || label;
-			b.onclick = () => fn(r);
-			acts.appendChild(b);
-			return b;
-		};
-		mk("Details", () => showDetail(r));
-		atd.appendChild(acts);
-		tr.appendChild(atd);
+		tr.querySelector(".itemsub").textContent = myNote.join(" · ");
+		const actBox = tr.querySelector(".actsteps");
+		for (const a of buildActions(r))
+			actBox.appendChild(makeActionStep(a, r, "cell"));
+		tr.querySelector(".actbtns .btn").onclick = () => showDetail(r);
 		frag.appendChild(tr);
 	}
 	tb.appendChild(frag);
@@ -4380,9 +4358,9 @@ async function onActionClick(r, a) {
 
 /* ---------- detail panel ---------- */
 function showDetail(r) {
-	const dlg = $("itemDialog"),
-		body = $("dlgBody");
+	const dlg = $("itemDialog");
 	const fees = r.fees;
+	const acts = buildActions(r);
 	const myOrders = state.openOrders.filter((o) => o.type_id === r.typeId);
 	const myHist = state.orderHistory
 		.filter((o) => o.type_id === r.typeId)
@@ -4398,115 +4376,181 @@ function showDetail(r) {
 	const sellFeesUnit = r.sellAsk * (fees.salesTax + fees.broker);
 	const relistCost = (amt) =>
 		Math.max(fees.brokerMinIsk, amt * fees.broker * (1 - fees.relistDiscount));
-	const bookHtml = (list, buy) => {
+
+	const fillBook = (listEl, list, buy) => {
 		const sorted = [...list]
 			.sort((a, b) => (buy ? b.price - a.price : a.price - b.price))
 			.slice(0, 6);
-		if (!sorted.length) return "<li>none at this hub</li>";
-		return sorted
-			.map(
-				(o) =>
-					`<li>${fmtIsk(o.price)} × ${fmtNum(o.volume_remain)} (${o.duration}d)</li>`,
-			)
-			.join("");
+		listEl.replaceChildren();
+		if (!sorted.length) {
+			listEl.appendChild(el("li", "", "none at this hub"));
+			return;
+		}
+		for (const o of sorted)
+			listEl.appendChild(
+				el(
+					"li",
+					"",
+					`${fmtIsk(o.price)} × ${fmtNum(o.volume_remain)} (${o.duration}d)`,
+				),
+			);
 	};
-	let myHtml =
-		"<p class='muted'>Not connected — connect to see your orders for this item.</p>";
+	fillBook($("dlgTopBuys"), r.book.buys, true);
+	fillBook($("dlgTopSells"), r.book.sells, false);
+
+	// Your position list: create only the <li> items that exist.
+	const posList = $("dlgPositionList");
+	posList.replaceChildren();
+	const addLi = (nodes) => {
+		const li = el("li");
+		for (const n of nodes)
+			li.appendChild(typeof n === "string" ? document.createTextNode(n) : n);
+		posList.appendChild(li);
+	};
 	if (state.hasAuth) {
-		myHtml =
-			"<ul class='minilist'>" +
-			(myOrders.length
-				? myOrders
-						.map(
-							(o) =>
-								`<li>${o.is_buy_order ? "BUY" : "SELL"} ${fmtIsk(o.price)} × ${fmtNum(o.volume_remain)} — issued ${esc(o.issued.slice(0, 10))} (${Math.round(daysOld(o.issued))}d ago). Suggested: ${o.is_buy_order ? (aboveAvg(r, r.buyBid) ? "— (above the average price)" : buyFarBelowAvg(r, r.buyBid) ? "— (far below the average price)" : fmtIsk(r.buyBid)) : belowAvg(r, r.sellAsk) ? "— (below the average price)" : fmtIsk(r.sellAsk)}.${o.is_buy_order && o.price < r.buyBid ? " <span class='neg'>You're undercut — raise or wait.</span>" : ""}${!o.is_buy_order && o.price > r.sellAsk ? " <span class='neg'>You're overpriced — undercut to win sales.</span>" : ""}${operationWaitMs(o) > 0 ? " <span class='neg'>Operation delay: you can change or cancel this order in " + fmtWait(operationWaitMs(o)) + ".</span>" : ""}</li>`,
-						)
-						.join("")
-				: "<li>No open order of yours on this item.</li>") +
-			(myHist.length
-				? myHist
-						.map(
-							(o) =>
-								`<li>History: ${o.is_buy_order ? "BUY" : "SELL"} ${fmtIsk(o.price)} × ${fmtNum(o.volume_remain)}/${fmtNum(o.volume_total)} filled=${o.volume_remain === 0 ? "yes" : "partial"} (${esc(o.issued.slice(0, 10))})</li>`,
-						)
-						.join("")
-				: "") +
-			(custody.length
-				? custody
-						.map(
-							(a) =>
-								`<li>You hold ×${fmtNum(a.quantity)} at location ${a.location_id}${a.location_id === state.hubId ? " (this hub)" : ""}${a.is_singleton ? " (packaged/singleton)" : ""}</li>`,
-						)
-						.join("")
-				: "") +
-			(corpCustody.length
-				? corpCustody
-						.map(
-							(a) =>
-								`<li>Corporation holds ×${fmtNum(a.quantity)} at location ${a.location_id}${a.location_id === state.hubId ? " (this hub)" : ""}${a.location_flag === "CorpDeliveries" ? " (in corporation deliveries)" : ""}${a.location_flag ? " (" + esc(a.location_flag) + ")" : ""}${a.is_singleton ? " (packaged/singleton)" : ""}</li>`,
-						)
-						.join("")
-				: "") +
-			(mySales.length
-				? mySales
-						.map(
-							(t) =>
-								`<li>Last sale: ${fmtIsk(t.unit_price)} × ${fmtNum(t.quantity)} on ${esc(t.date.slice(0, 10))}</li>`,
-						)
-						.join("")
-				: "") +
-			"</ul>";
+		$("dlgNotConnected").hidden = true;
+		posList.hidden = false;
+		if (!myOrders.length) addLi(["No open order of yours on this item."]);
+		for (const o of myOrders) {
+			const nodes = [
+				`${o.is_buy_order ? "BUY" : "SELL"} ${fmtIsk(o.price)} × ${fmtNum(o.volume_remain)} — issued ${o.issued.slice(0, 10)} (${Math.round(daysOld(o.issued))}d ago). Suggested: ${o.is_buy_order ? (aboveAvg(r, r.buyBid) ? "— (above the average price)" : buyFarBelowAvg(r, r.buyBid) ? "— (far below the average price)" : fmtIsk(r.buyBid)) : belowAvg(r, r.sellAsk) ? "— (below the average price)" : fmtIsk(r.sellAsk)}.`,
+			];
+			if (o.is_buy_order && o.price < r.buyBid)
+				nodes.push(" ", el("span", "neg", "You're undercut — raise or wait."));
+			if (!o.is_buy_order && o.price > r.sellAsk)
+				nodes.push(
+					" ",
+					el("span", "neg", "You're overpriced — undercut to win sales."),
+				);
+			if (operationWaitMs(o) > 0)
+				nodes.push(
+					" ",
+					el(
+						"span",
+						"neg",
+						"Operation delay: you can change or cancel this order in " +
+							fmtWait(operationWaitMs(o)) +
+							".",
+					),
+				);
+			addLi(nodes);
+		}
+		for (const o of myHist)
+			addLi([
+				`History: ${o.is_buy_order ? "BUY" : "SELL"} ${fmtIsk(o.price)} × ${fmtNum(o.volume_remain)}/${fmtNum(o.volume_total)} filled=${o.volume_remain === 0 ? "yes" : "partial"} (${o.issued.slice(0, 10)})`,
+			]);
+		for (const a of custody)
+			addLi([
+				`You hold ×${fmtNum(a.quantity)} at location ${a.location_id}${a.location_id === state.hubId ? " (this hub)" : ""}${a.is_singleton ? " (packaged/singleton)" : ""}`,
+			]);
+		for (const a of corpCustody)
+			addLi([
+				`Corporation holds ×${fmtNum(a.quantity)} at location ${a.location_id}${a.location_id === state.hubId ? " (this hub)" : ""}${a.location_flag === "CorpDeliveries" ? " (in corporation deliveries)" : ""}${a.location_flag ? " (" + a.location_flag + ")" : ""}${a.is_singleton ? " (packaged/singleton)" : ""}`,
+			]);
+		for (const t of mySales)
+			addLi([
+				`Last sale: ${fmtIsk(t.unit_price)} × ${fmtNum(t.quantity)} on ${t.date.slice(0, 10)}`,
+			]);
+	} else {
+		$("dlgNotConnected").hidden = false;
+		posList.hidden = true;
 	}
-	body.innerHTML = `
-    <p><img src="https://images.evetech.net/types/${r.typeId}/icon?size=64" alt="" width="48" height="48" style="vertical-align:middle;border-radius:6px"> <strong style="font-size:1.1rem">${esc(r.name)}</strong> <span class="muted">type ${r.typeId} · ${esc(state.hubName || String(state.hubId))}${state.hubIsUpwell ? " (Upwell)" : ""}</span></p>
-    <div class="detgrid">
-      <div class="detbox"><h3>Do this now</h3><div class="actsteps">${
-				buildActions(r).length
-					? buildActions(r)
-							.map((a, i) =>
-								a.kind === "wait"
-									? `<div class="actstep ${a.kind}" title="${esc(a.text)}"><span class="actverb ${a.kind}">${actionVerb(a)}</span> ${esc(a.text)}</div>`
-									: a.kind === "reprocess"
-										? `<button type="button" class="actstep ${a.kind}" data-act="${i}" title="${esc(a.text)} ${a.buyToMelt ? "Click to copy the buy price and open the item." : "Click to copy what you get back."}"><span class="actverb ${a.kind}">${actionVerb(a)}</span> ${esc(a.text)}</button>`
-										: `<button type="button" class="actstep ${a.kind}" data-act="${i}" title="Copy ${fmtPriceCopy(a.price)} ISK and open ${esc(r.name)} in your in-game market window"><span class="actverb ${a.kind}">${actionVerb(a)}</span> ${esc(a.text)}</button>`,
-							)
-							.join("")
-					: '<p class="muted small">No action you can perform right now for this item.</p>'
-			}</div><h3>Suggested action</h3><dl class="kv">
-        <dt>Best buy now</dt><dd>${fmtIsk(r.bestBuy)}</dd>
-        <dt>Your buy bid</dt><dd>${aboveAvg(r, r.buyBid) ? "— (above the average price)" : buyFarBelowAvg(r, r.buyBid) ? "— (far below the average price)" : fmtIsk(r.buyBid)}</dd>
-        <dt>Lowest sell now</dt><dd>${r.bestSell == null ? "no sell order" : fmtIsk(r.bestSell)}</dd>
-        <dt>Your sell ask</dt><dd>${r.bestSell == null ? "no sell order" : belowAvg(r, r.sellAsk) ? "— (below the average price)" : fmtIsk(r.sellAsk)}</dd>
-        <dt>Est. profit / unit</dt><dd class="${r.profitUnit >= 0 ? "pos" : "neg"}">${fmtIsk(r.profitUnit)}</dd>
-        <dt>Margin after fees</dt><dd>${fmtPct(r.margin, 2)}</dd>
-        <dt>Volume / day (30d)</dt><dd>${fmtNum(r.volDay)}</dd>
-        <dt>Est. ISK / day</dt><dd>${fmtIsk(r.iskPerDay)}</dd>
-        <dt>Orders competing</dt><dd>${r.buyOrders} buy · ${r.sellOrders} sell</dd>
-        ${r.reprocess && (r.heldHubQty > 0 || r.reprocess.gainBuy > 0) ? `<dt>Melt yield (yours)</dt><dd>${fmtPct(r.reprocess.yieldPct / 100, 1)}</dd><dt>Value after melt / unit</dt><dd>${fmtIsk(r.reprocess.perUnit)}</dd><dt>Reprocessing tax / unit</dt><dd>${r.reprocess.taxRate > 0 ? fmtIsk(r.reprocess.taxPerUnit) + " (" + fmtPct(r.reprocess.taxRate, 2) + (r.reprocess.taxKnown ? "" : ", from sell prices") + ")" : state.hubIsUpwell ? "owner-set; assumed 0%" : fmtIsk(0)}</dd><dt>Sell as-is net / unit</dt><dd>${r.reprocess.netPerUnit == null ? "no sell order" : fmtIsk(r.reprocess.netPerUnit)}</dd><dt>Melt gain if held / unit</dt><dd class="${r.reprocess.gainHeld >= 0 ? "pos" : "neg"}">${fmtIsk(r.reprocess.gainHeld)}</dd><dt>Melt gain if bought / unit</dt><dd class="${r.reprocess.gainBuy >= 0 ? "pos" : "neg"}">${fmtIsk(r.reprocess.gainBuy)}</dd>` : ""}
-      </dl>
-      </div>
-      <div class="detbox"><h3>Fee breakdown (per unit, yours)</h3><dl class="kv">
-        <dt>Broker fee</dt><dd>${fmtPct(fees.broker, 2)} (BR ${fees.brLvl})</dd>
-        <dt>Sales tax</dt><dd>${fmtPct(fees.salesTax, 2)} (Accounting ${fees.accLvl})</dd>
-        <dt>Buy-side cost</dt><dd>${fmtIsk(buyCostUnit)}</dd>
-        <dt>Sell-side fees</dt><dd>${fmtIsk(sellFeesUnit)}</dd>
-        <dt>Relist a ${r.bestSell == null ? "—" : fmtIsk(r.sellAsk) + " order"}</dt><dd>≈ ${r.bestSell == null ? "no sell order" : belowAvg(r, r.sellAsk) ? "— (below the average price)" : fmtIsk(relistCost(r.sellAsk))} (−${fmtPct(fees.relistDiscount, 0)} relist discount, ABR ${fees.abrLvl})</dd>
-        <dt>Break-even sell</dt><dd>${fmtIsk(buyCostUnit / (1 - fees.salesTax - fees.broker))}</dd>
-      </dl><p class="muted small">Broker fee is paid when an order is created/modified; sales tax on sale. Upwell: 0.5% SCC + owner % (assumed total ${fmtPct(fees.broker, 2)} here).</p></div>
-      <div class="detbox"><h3>30-day history (region)</h3><canvas class="spark" id="spark" width="640" height="220" aria-label="Price history chart"></canvas>
-        <ul class="minilist"><li>avg price (30d): ${fmtIsk(r.avgDay)}</li><li>trend: ${r.trend > 0 ? "rising ▲" : r.trend < 0 ? "falling ▼" : "flat ●"}</li></ul></div>
-      <div class="detbox"><h3>Hub order book (top)</h3>
-        <strong>Top buys</strong><ul class="minilist">${bookHtml(r.book.buys, true)}</ul>
-        <strong>Top sells</strong><ul class="minilist">${bookHtml(r.book.sells, false)}</ul></div>
-      <div class="detbox"><h3>Your position</h3>${myHtml}</div>
-    </div>`;
-	document.querySelectorAll("#dlgBody [data-act]").forEach((b) => {
-		const a = buildActions(r)[Number(b.dataset.act)];
-		if (a) b.onclick = () => onActionClick(r, a);
-	});
-	/* The chart points are not in the saved store (they made each entry
-	   about 13 times larger). Load this one item's history only when its
-	   detail dialog opens, and draw when it arrives. */
+
+	// Header + Do this now
+	const icon = $("dlgIcon");
+	icon.src = `https://images.evetech.net/types/${r.typeId}/icon?size=64`;
+	icon.onerror = () => {
+		icon.style.visibility = "hidden";
+	};
+	icon.onload = () => {
+		icon.style.visibility = "";
+	};
+	$("dlgName").textContent = r.name;
+	$("dlgMeta").textContent =
+		`type ${r.typeId} · ${state.hubName || String(state.hubId)}${state.hubIsUpwell ? " (Upwell)" : ""}`;
+	const actBox = $("dlgActions");
+	actBox.replaceChildren();
+	for (const a of acts) actBox.appendChild(makeActionStep(a, r, "dlg"));
+	$("dlgNoAction").hidden = acts.length > 0;
+
+	const set = (id, text, cls) => {
+		const n = $(id);
+		n.textContent = text;
+		n.className = cls || "";
+	};
+	set("dlgBestBuy", fmtIsk(r.bestBuy));
+	set(
+		"dlgBuyBid",
+		aboveAvg(r, r.buyBid)
+			? "— (above the average price)"
+			: buyFarBelowAvg(r, r.buyBid)
+				? "— (far below the average price)"
+				: fmtIsk(r.buyBid),
+	);
+	set("dlgBestSell", r.bestSell == null ? "no sell order" : fmtIsk(r.bestSell));
+	set(
+		"dlgSellAsk",
+		r.bestSell == null
+			? "no sell order"
+			: belowAvg(r, r.sellAsk)
+				? "— (below the average price)"
+				: fmtIsk(r.sellAsk),
+	);
+	set("dlgProfitUnit", fmtIsk(r.profitUnit), r.profitUnit >= 0 ? "pos" : "neg");
+	set("dlgMargin", fmtPct(r.margin, 2));
+	set("dlgVolDay", fmtNum(r.volDay));
+	set("dlgIskPerDay", fmtIsk(r.iskPerDay));
+	set("dlgCompeting", `${r.buyOrders} buy · ${r.sellOrders} sell`);
+	const showMelt = r.reprocess && (r.heldHubQty > 0 || r.reprocess.gainBuy > 0);
+	$("dlgMeltRows").hidden = !showMelt;
+	if (showMelt) {
+		set("dlgMeltYield", fmtPct(r.reprocess.yieldPct / 100, 1));
+		set("dlgMeltPerUnit", fmtIsk(r.reprocess.perUnit));
+		set(
+			"dlgMeltTax",
+			r.reprocess.taxRate > 0
+				? `${fmtIsk(r.reprocess.taxPerUnit)} (${fmtPct(r.reprocess.taxRate, 2)}${r.reprocess.taxKnown ? "" : ", from sell prices"})`
+				: state.hubIsUpwell
+					? "owner-set; assumed 0%"
+					: fmtIsk(0),
+		);
+		set(
+			"dlgMeltNet",
+			r.reprocess.netPerUnit == null
+				? "no sell order"
+				: fmtIsk(r.reprocess.netPerUnit),
+		);
+		set(
+			"dlgMeltGainHeld",
+			fmtIsk(r.reprocess.gainHeld),
+			r.reprocess.gainHeld >= 0 ? "pos" : "neg",
+		);
+		set(
+			"dlgMeltGainBuy",
+			fmtIsk(r.reprocess.gainBuy),
+			r.reprocess.gainBuy >= 0 ? "pos" : "neg",
+		);
+	}
+
+	set("dlgBrokerFee", `${fmtPct(fees.broker, 2)} (BR ${fees.brLvl})`);
+	set("dlgSalesTax", `${fmtPct(fees.salesTax, 2)} (Accounting ${fees.accLvl})`);
+	set("dlgBuyCost", fmtIsk(buyCostUnit));
+	set("dlgSellFees", fmtIsk(sellFeesUnit));
+	$("dlgRelistLabel").textContent =
+		`Relist a ${r.bestSell == null ? "—" : fmtIsk(r.sellAsk) + " order"}`;
+	set(
+		"dlgRelist",
+		`≈ ${r.bestSell == null ? "no sell order" : belowAvg(r, r.sellAsk) ? "— (below the average price)" : fmtIsk(relistCost(r.sellAsk))} (−${fmtPct(fees.relistDiscount, 0)} relist discount, ABR ${fees.abrLvl})`,
+	);
+	set("dlgBreakEven", fmtIsk(buyCostUnit / (1 - fees.salesTax - fees.broker)));
+	$("dlgFeeNote").textContent =
+		`Broker fee is paid when an order is created/modified; sales tax on sale. Upwell: 0.5% SCC + owner % (assumed total ${fmtPct(fees.broker, 2)} here).`;
+	set("dlgAvgPrice", fmtIsk(r.avgDay));
+	set(
+		"dlgTrend",
+		r.trend > 0 ? "rising ▲" : r.trend < 0 ? "falling ▼" : "flat ●",
+	);
+
 	drawSpark($("spark"), r.hist);
 	if (!r.hist.length && state.regionId) {
 		const cv = $("spark"),
@@ -4516,7 +4560,8 @@ function showDetail(r) {
 			if (pts.length && cv.isConnected) drawSpark(cv, pts);
 		});
 	}
-	if (typeof dlg.showModal === "function") dlg.showModal();
+	if (typeof dlg.showModal === "function" && !dlg.open) dlg.showModal();
+	else if (typeof dlg.showModal !== "function") dlg.setAttribute("open", "");
 }
 /* Load one item's chart points on demand (they are not saved; see the
    history store comment). Used by the detail dialog only. */
@@ -4710,10 +4755,11 @@ async function restoreSession() {
 function wakeDueRefreshes() {
 	if (refreshInFlight || state.analyzing) return false;
 	const now = Date.now();
-	for (const t of dueAtByGroup.values()) if (now >= t) {
-		autoRefreshTick();
-		return true;
-	}
+	for (const t of dueAtByGroup.values())
+		if (now >= t) {
+			autoRefreshTick();
+			return true;
+		}
 	return false;
 }
 /* The tab came back (or the window got focus again after the game):

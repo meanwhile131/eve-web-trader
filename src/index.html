@@ -107,7 +107,17 @@
 							Recommended station-trading actions per item. Sortable columns.
 						</caption>
 						<thead>
-							<tr id="theadRow"></tr>
+							<tr id="theadRow">
+								<th scope="col">
+									<button type="button" data-sort="name">Item</button>
+								</th>
+								<th scope="col">
+									<button type="button" data-sort="actionText">
+										Do this now
+									</button>
+								</th>
+								<th scope="col"></th>
+							</tr>
 						</thead>
 						<tbody id="actionsBody">
 							<tr>
@@ -115,6 +125,35 @@
 							</tr>
 						</tbody>
 					</table>
+					<template id="rowTpl"
+						><tr>
+							<td class="itemcol">
+								<div class="itemcell">
+									<img alt="" width="32" height="32" loading="lazy" />
+									<div>
+										<span class="nm"></span>
+										<span class="badge mine" hidden>your order</span
+										><span class="badge hold" hidden>you hold</span
+										><span class="badge upwell" hidden>upwell</span
+										><span class="badge stale" hidden>wide spread</span>
+									</div>
+								</div>
+								<div class="itemsub"></div>
+							</td>
+							<td class="doaction"><div class="actsteps"></div></td>
+							<td class="rowact">
+								<div class="actbtns">
+									<button type="button" class="btn mini" title="Details">
+										Details
+									</button>
+								</div>
+							</td>
+						</tr></template
+					>
+					<template id="emptyRowTpl"
+						><tr>
+							<td colspan="3" class="empty"></td></tr
+					></template>
 				</div>
 				<p class="muted small">
 					Margin and ISK/day are after fees at your skills. Prices can lag ~5
@@ -140,7 +179,103 @@
 					</button>
 				</form>
 			</div>
-			<div id="dlgBody"></div>
+			<div id="dlgBody">
+				<p class="dlg-head">
+					<img id="dlgIcon" alt="" width="48" height="48" />
+					<strong id="dlgName"></strong>
+					<span class="muted" id="dlgMeta"></span>
+				</p>
+				<div class="detgrid">
+					<div class="detbox">
+						<h3>Do this now</h3>
+						<div class="actsteps" id="dlgActions"></div>
+						<p class="muted small" id="dlgNoAction" hidden>
+							No action you can perform right now for this item.
+						</p>
+						<h3>Suggested action</h3>
+						<dl class="kv">
+							<dt>Best buy now</dt>
+							<dd id="dlgBestBuy"></dd>
+							<dt>Your buy bid</dt>
+							<dd id="dlgBuyBid"></dd>
+							<dt>Lowest sell now</dt>
+							<dd id="dlgBestSell"></dd>
+							<dt>Your sell ask</dt>
+							<dd id="dlgSellAsk"></dd>
+							<dt>Est. profit / unit</dt>
+							<dd id="dlgProfitUnit"></dd>
+							<dt>Margin after fees</dt>
+							<dd id="dlgMargin"></dd>
+							<dt>Volume / day (30d)</dt>
+							<dd id="dlgVolDay"></dd>
+							<dt>Est. ISK / day</dt>
+							<dd id="dlgIskPerDay"></dd>
+							<dt>Orders competing</dt>
+							<dd id="dlgCompeting"></dd>
+							<div id="dlgMeltRows" hidden>
+								<dt>Melt yield (yours)</dt>
+								<dd id="dlgMeltYield"></dd>
+								<dt>Value after melt / unit</dt>
+								<dd id="dlgMeltPerUnit"></dd>
+								<dt>Reprocessing tax / unit</dt>
+								<dd id="dlgMeltTax"></dd>
+								<dt>Sell as-is net / unit</dt>
+								<dd id="dlgMeltNet"></dd>
+								<dt>Melt gain if held / unit</dt>
+								<dd id="dlgMeltGainHeld"></dd>
+								<dt>Melt gain if bought / unit</dt>
+								<dd id="dlgMeltGainBuy"></dd>
+							</div>
+						</dl>
+					</div>
+					<div class="detbox">
+						<h3>Fee breakdown (per unit, yours)</h3>
+						<dl class="kv">
+							<dt>Broker fee</dt>
+							<dd id="dlgBrokerFee"></dd>
+							<dt>Sales tax</dt>
+							<dd id="dlgSalesTax"></dd>
+							<dt>Buy-side cost</dt>
+							<dd id="dlgBuyCost"></dd>
+							<dt>Sell-side fees</dt>
+							<dd id="dlgSellFees"></dd>
+							<dt id="dlgRelistLabel">Relist</dt>
+							<dd id="dlgRelist"></dd>
+							<dt>Break-even sell</dt>
+							<dd id="dlgBreakEven"></dd>
+						</dl>
+						<p class="muted small" id="dlgFeeNote"></p>
+					</div>
+					<div class="detbox">
+						<h3>30-day history (region)</h3>
+						<canvas
+							class="spark"
+							id="spark"
+							width="640"
+							height="220"
+							aria-label="Price history chart"
+						></canvas>
+						<ul class="minilist">
+							<li>avg price (30d): <span id="dlgAvgPrice"></span></li>
+							<li>trend: <span id="dlgTrend"></span></li>
+						</ul>
+					</div>
+					<div class="detbox">
+						<h3>Hub order book (top)</h3>
+						<strong>Top buys</strong>
+						<ul class="minilist" id="dlgTopBuys"></ul>
+						<strong>Top sells</strong>
+						<ul class="minilist" id="dlgTopSells"></ul>
+					</div>
+					<div class="detbox">
+						<h3>Your position</h3>
+						<p class="muted" id="dlgNotConnected">
+							Not connected — connect to see your orders for this item.
+						</p>
+						<ul class="minilist" id="dlgPositionList" hidden></ul>
+					</div>
+				</div>
+			</div>
 		</dialog>
 
 		<noscript
