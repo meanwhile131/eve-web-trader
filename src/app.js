@@ -115,6 +115,11 @@ const state = {
 	meltBonus: null, // skill key -> yield bonus per level, percent, from SDE (loadReprocessing); null = use fallback numbers
 	adjPrices: null, // material typeId -> CCP adjusted price (ESI /markets/prices/), for the reprocessing tax; null = not loaded
 	histMap: new Map(),
+	// True while the history for the shown candidates is still loading.
+	// While true the table shows no actions (see renderTable): a row
+	// built from stored or partial history can change once the missing
+	// history arrives (volume, quantities, slot/capital ranking).
+	histPending: false,
 	marketKey: "",
 	analyzing: false,
 	sortKey: "iskPerDay",
@@ -825,13 +830,12 @@ async function refreshHistories() {
 		]),
 	];
 	if (!candIds.length) return;
-	// Table from the store at once; the rest loads in the foreground
+	// No actions until the missing history has loaded (see
+	// histPending): rows from the store alone would change once the
+	// live history arrives. The rest loads in the foreground
 	// (awaited), so no second history load runs at the same time as
 	// this one and fights it over the one progress bar.
 	seedHistoryFromStore(state.regionId, candIds);
-	state.rows = buildRows(state.byType, state.histMap);
-	renderTable();
-	$("exportBtn").disabled = !state.rows.length;
 	await fetchMissingHistory(state.regionId, candIds);
 }
 async function autoRefreshTick() {
@@ -1634,6 +1638,7 @@ function forgetSession() {
 	state.hubOwnerCorp = null;
 	state.byType = null;
 	state.histMap.clear();
+	state.histPending = false;
 	state.histCache.clear();
 	// Market history stays: it is public game data, not character data.
 	// A new token reuses the same saved history.
@@ -2247,31 +2252,61 @@ function seedHistoryFromStore(regionId, typeIds) {
    history load runs at a time and it alone owns the progress bar. */
 async function fetchMissingHistory(regionId, typeIds) {
 	const missing = typeIds.filter((tid) => !state.histMap.has(tid));
-	if (!missing.length) return;
+	if (!missing.length) {
+		// History already complete: if a caller hid the actions for
+		// this load (histPending), build them now from the full map.
+		if (state.histPending) {
+			state.histPending = false;
+			if (state.byType) {
+				state.rows = buildRows(state.byType, state.histMap);
+				renderTable();
+				$("exportBtn").disabled = !state.rows.length;
+			}
+		}
+		return;
+	}
+	// No actions until this load ends (see histPending in state): the
+	// caller may already have built rows from stored history, and the
+	// rebuild below replaces them once every candidate has history.
 	// Progress only: no table rebuild while history loads. Before, each
 	// batch rebuilt every row and re-rendered the whole table, so with
 	// ~1,000 arrivals a second the page spent its core on table work
-	// instead of loading history. The caller already showed the cached
-	// rows; the one rebuild below runs once, when the load ends.
-	const hist = await fetchHistory(
-		regionId,
-		missing,
-		(done, total) =>
-			progress(
-				0.72 + 0.16 * (total ? done / total : 1),
-				`Market history: ${done}/${total}…`,
-			),
-	);
-	if (!state.byType) return;
-	for (const [tid, h] of hist) state.histMap.set(tid, h);
-	state.rows = buildRows(state.byType, state.histMap);
+	// instead of loading history. The one rebuild below runs once,
+	// when the load ends.
+	state.histPending = true;
+	state.rows = [];
 	renderTable();
-	$("exportBtn").disabled = !state.rows.length;
-	progress(1, "Done.");
-	const doneSeq = progSeq;
-	setTimeout(() => {
-		if (progSeq === doneSeq) progress(null);
-	}, 1200);
+	$("exportBtn").disabled = true;
+	try {
+		const hist = await fetchHistory(
+			regionId,
+			missing,
+			(done, total) =>
+				progress(
+					0.72 + 0.16 * (total ? done / total : 1),
+					`Market history: ${done}/${total}…`,
+				),
+		);
+		if (!state.byType) return;
+		for (const [tid, h] of hist) state.histMap.set(tid, h);
+		state.histPending = false;
+		state.rows = buildRows(state.byType, state.histMap);
+		renderTable();
+		$("exportBtn").disabled = !state.rows.length;
+		progress(1, "Done.");
+		const doneSeq = progSeq;
+		setTimeout(() => {
+			if (progSeq === doneSeq) progress(null);
+		}, 1200);
+	} finally {
+		// Also on error or a missing byType: rows stay empty (above),
+		// and the table must leave the loading state so it does not
+		// claim history is loading when it is not.
+		if (state.histPending) {
+			state.histPending = false;
+			renderTable();
+		}
+	}
 }
 async function analyze() {
 	if (state.analyzing) {
@@ -2304,6 +2339,7 @@ async function analyze() {
 		if (freshHub) {
 			state.byType = null;
 			state.histMap.clear();
+			state.histPending = false;
 			state.marketKey = key;
 		}
 		progress(0.02, "Resolving hub station…");
@@ -2399,7 +2435,13 @@ async function analyze() {
 				candIds.length +
 				" candidate(s) (volume/day)…",
 		);
-		// Show rows from the browser store at once; fetch only the rest
+		state.histPending = true;
+		state.rows = [];
+		renderTable();
+		$("exportBtn").disabled = true;
+		// No actions until the missing history has loaded (see
+		// histPending): rows from the browser store alone would change
+		// once the live history arrives. Fetch only the rest
 		// (fetchHistory re-checks the store, so a hit costs no request).
 		// The missing history then loads in the foreground (awaited),
 		// so it cannot run beside a second load and fight over the bar.
@@ -2407,9 +2449,6 @@ async function analyze() {
 		const hadCachedRows = seeded.filled > 0;
 		if (hadCachedRows) {
 			state.byType = byType;
-			state.rows = buildRows(byType, state.histMap);
-			renderTable();
-			$("exportBtn").disabled = !state.rows.length;
 			// Foreground (awaited): the bar stays on this one load
 			// instead of jumping to Done and back for a background load.
 			await fetchMissingHistory(state.regionId, candIds);
@@ -2424,6 +2463,10 @@ async function analyze() {
 			scheduleAutoRefresh();
 			return;
 		}
+		state.histPending = true;
+		state.rows = [];
+		renderTable();
+		$("exportBtn").disabled = true;
 		const hist = await fetchHistory(state.regionId, candIds, (done, total) =>
 			progress(
 				0.72 + 0.16 * (total ? done / total : 1),
@@ -2431,6 +2474,7 @@ async function analyze() {
 			),
 		);
 		for (const [tid, h] of hist) state.histMap.set(tid, h);
+		state.histPending = false;
 		state.byType = byType;
 		progress(0.9, "Building fee-accurate actions…");
 		state.rows = buildRows(byType, state.histMap);
@@ -2447,6 +2491,13 @@ async function analyze() {
 		}, 1200);
 		scheduleAutoRefresh(); // next reload at the earliest Expires header ESI sent
 	} catch (e) {
+		if (state.histPending) {
+			// History never finished loading: keep no actions on screen
+		// (the pending rows were cleared above). Leave the loading
+		// state too, so the table does not claim history is loading.
+			state.histPending = false;
+			renderTable();
+		}
 		progress(null);
 		const transient = e && (e.transient || TRANSIENT_5XX.has(e.status));
 		if (transient && state.rows.length) {
@@ -2496,17 +2547,28 @@ async function applyFilters() {
 		await loadAdjustedPrices();
 		await loadReprocessing(state.byType);
 	}
-	state.rows = buildRows(state.byType, state.histMap);
-	renderTable();
-	$("exportBtn").disabled = !state.rows.length;
-	if (state.hasAuth) updateSessionUI();
-	if (state.analyzing) return;
 	const wanted = new Set([
 		...prefilterCandidates(state.byType),
 		...heldTypeIds(state.byType),
 	]);
-	if ([...wanted].some((tid) => !state.histMap.has(tid)))
+	if (state.analyzing) {
+		// analyze() owns the table now and hides actions until its
+		// history has loaded; do not rebuild rows over it.
+		if (state.hasAuth) updateSessionUI();
+		return;
+	}
+	if ([...wanted].some((tid) => !state.histMap.has(tid))) {
+		// No actions until the missing history has loaded (see
+		// histPending): fetchMissingHistory clears the table and
+		// rebuilds it once, when the load ends.
+		if (state.hasAuth) updateSessionUI();
 		await fetchMissingHistory(state.regionId, [...wanted]);
+		return;
+	}
+	state.rows = buildRows(state.byType, state.histMap);
+	renderTable();
+	$("exportBtn").disabled = !state.rows.length;
+	if (state.hasAuth) updateSessionUI();
 }
 function scheduleAnalyze() {
 	clearTimeout(analyzeTimer);
@@ -3772,6 +3834,18 @@ function buildHead() {
 function renderTable() {
 	const tb = $("actionsBody");
 	tb.innerHTML = "";
+	// While market history is still loading, show no actions: rows
+	// built from stored or partial history would change once the
+	// missing history arrives.
+	if (state.histPending) {
+		$("actionsSub").textContent = "";
+		const tr = el("tr");
+		const td = el("td", "empty", "Loading market history…");
+		td.colSpan = 3;
+		tr.appendChild(td);
+		tb.appendChild(tr);
+		return;
+	}
 	$("actionsSub").textContent = state.rows.length
 		? `— ${state.rows.length} item(s) at ${state.hubName || state.hubId}`
 		: "";
