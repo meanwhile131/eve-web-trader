@@ -122,7 +122,7 @@ const state = {
 	histPending: false,
 	marketKey: "",
 	analyzing: false,
-	sortKey: "iskPerDay",
+	sortKey: "score",
 	sortDir: -1,
 };
 
@@ -412,7 +412,7 @@ function slotsAfterCancels() {
 			matCache,
 		);
 		const meltNet = melt && melt.portion === 1 ? melt.perUnit - buyCost : null;
-		if (net < 0 && !(meltNet != null && meltNet > 0)) frees++; // same test as the cancel step
+		if ((net < 0 && !(meltNet != null && meltNet > 0)) || isDeadBuyOrder(o)) frees++; // same tests as the cancel steps
 	}
 	const value = Math.min(total, freeNow + frees);
 	_freesCache = { byType: state.byType, openOrders: state.openOrders, value };
@@ -1924,7 +1924,9 @@ function histStats(h) {
 		cut30 = now - 30 * DAY,
 		cut90 = now - 90 * DAY;
 	let vol30 = 0,
-		wsum30 = 0;
+		wsum30 = 0,
+		days30 = 0;
+	const vols30 = [];
 	const last90Avgs = [],
 		allAvgs = [];
 	for (const d of h || []) {
@@ -1937,11 +1939,20 @@ function histStats(h) {
 			const v = d.volume || 0;
 			vol30 += v;
 			wsum30 += d.average * v;
+			vols30.push(v);
+			if (v > 0) days30++;
 		}
 	}
 	const refMedian = medianOf(last90Avgs.length ? last90Avgs : allAvgs);
+	// Steady volume: the median day-like volume over the last 30 days
+	// (days with no trade count as zero). A burst item (one huge day,
+	// then silence) has a high volDay but a low steadyVol, so the
+	// expected daily sales use the steady number, not the burst.
+	while (vols30.length < 30) vols30.push(0);
 	return {
 		volDay: vol30 / 30,
+		steadyVol: medianOf(vols30),
+		activeDays30: days30,
 		avgDay: vol30 > 0 ? wsum30 / vol30 : refMedian,
 		refMedian,
 	};
@@ -2063,7 +2074,7 @@ function nextHistoryExpiry() {
    Nothing here carries a token, and forgetting the token does not
    clear it: history is public market data for the game, not for a
    character. */
-const HIST_LS_KEY = "sta.history." + COMPAT + ".v2";
+const HIST_LS_KEY = "sta.history." + COMPAT + ".v3"; // v3: entries carry steadyVol/activeDays30; v2 entries had neither and made bad-volume items pass
 // One region per store: a refresh loses every other region's history.
 // The key carries the region, so items in regions you visit stay cached.
 const histKey = (regionId) => HIST_LS_KEY + "." + regionId;
@@ -2094,7 +2105,9 @@ function statsEntry(h) {
 		cut90 = now - 90 * DAY;
 	const rows = Array.isArray(h) ? h : [];
 	let vol30 = 0,
-		wsum30 = 0;
+		wsum30 = 0,
+		days30 = 0;
+	const vols30 = [];
 	const last90Avgs = [],
 		allAvgs = [];
 	for (const d of rows) {
@@ -2107,6 +2120,8 @@ function statsEntry(h) {
 			const v = d.volume || 0;
 			vol30 += v;
 			wsum30 += d.average * v;
+			vols30.push(v);
+			if (v > 0) days30++;
 		}
 	}
 	const refMedian = medianOf(last90Avgs.length ? last90Avgs : allAvgs);
@@ -2120,8 +2135,11 @@ function statsEntry(h) {
 			trend = chg > 0.02 ? 1 : chg < -0.02 ? -1 : 0;
 		}
 	}
+	while (vols30.length < 30) vols30.push(0);
 	return {
 		volDay: vol30 / 30,
+		steadyVol: medianOf(vols30),
+		activeDays30: days30,
 		avgDay: vol30 > 0 ? wsum30 / vol30 : refMedian,
 		refMedian,
 		trend,
@@ -2134,13 +2152,19 @@ function histFromStore(e) {
 		return {
 			u: e.u,
 			volDay: hs.volDay,
+			steadyVol: hs.steadyVol,
+			activeDays30: hs.activeDays30,
 			avgDay: hs.avgDay,
 			refMedian: hs.refMedian,
 			trend: trendOf(e.d),
 			spark: e.d.slice(-30).map((x) => [x.date, x.average, x.volume || 0]),
 		};
 	}
-	if (isFinite(e.volDay)) return e; // stats entry as saved, expiry (.u) included
+	// Stats entry as saved. Entries without steady numbers (saved
+	// before steady volume existed) are rejected: buildRows would
+	// otherwise fall back to mean volume and let bad-volume items
+	// like Compressed Moissanite Z-Grade pass the buy test.
+	if (isFinite(e.volDay) && isFinite(e.steadyVol) && isFinite(e.activeDays30)) return e;
 	return null;
 }
 function loadHistStore(regionId) {
@@ -2810,6 +2834,75 @@ function bestOf(list, buy) {
 		? Math.max(...list.map((o) => o.price))
 		: Math.min(...list.map((o) => o.price));
 }
+/* Units ahead of you in the queue at your target price: competitor
+   orders priced better than you, plus competitor volume at your exact
+   price (orders at the same price fill first, in time order). Your own
+   orders never count. Daily sales cannot exceed what this queue and
+   the day's steady volume leave for you. */
+function queueAheadOf(book, isBuy, myPrice, myIds) {
+	let q = 0;
+	for (const o of book) {
+		if (myIds && myIds.has(o.order_id)) continue;
+		if (isBuy ? o.price > myPrice : o.price < myPrice) q += o.volume_remain || 0;
+		else if (o.price === myPrice) q += o.volume_remain || 0;
+	}
+	return q;
+}
+/* Steady-volume score 0..1: how even the last 30 days were. One huge
+   day gives a low score; most days trading at a similar size gives a
+   high one. Used to prefer decent, consistent volume when money and
+   slots are handed out. */
+function steadyScoreOf(volDay, steadyVol, activeDays30) {
+	if (!(volDay > 0)) return 0;
+	const even = Math.min(1, (steadyVol || 0) / volDay);
+	const active = Math.min(1, (activeDays30 || 0) / 20);
+	return 0.6 * even + 0.4 * active;
+}
+/* Bad volume for a fresh buy: the item does not trade most days, or
+   the steady daily volume is under 1 unit. Ranking alone is not
+   enough here: a rare moon ore such as Compressed Moissanite Z-Grade
+   can still show a large one-off profit and take a slot and wallet
+   money, then sit unsold for weeks. Fresh buys and buy-to-melt buys
+   are blocked when volume is bad. Held stock and your own open
+   orders are not blocked: you still need sell, melt, reprice and
+   cancel steps for them. */
+const MIN_ACTIVE_DAYS_FOR_BUY = 10; // traded on at least 10 of the last 30 days
+const MIN_STEADY_VOL_FOR_BUY = 1; // at least 1 unit on a steady (median) day
+function hasBadVolumeForBuy(r) {
+	if (r.steadyVol == null || r.activeDays30 == null) return true; // unknown volume blocks a fresh buy
+	return r.steadyVol < MIN_STEADY_VOL_FOR_BUY || r.activeDays30 < MIN_ACTIVE_DAYS_FOR_BUY;
+}
+/* True when you already have an open buy order for this item. Checked
+   against the live order list, not only the row snapshot: a row built
+   before your orders loaded (or shown again without a rebuild) has an
+   empty myBuyOrders, and its fresh-buy step then asked you to buy an
+   item you had already ordered (Compressed Flawed Kangite). Any open
+   buy order for the item, at this hub or not, blocks a fresh buy and
+   a buy-to-melt; reprice and cancel steps for your own orders stay. */
+function hasOpenBuyOrder(r) {
+	if (r.myBuyOrders && r.myBuyOrders.length) return true;
+	if (!state.hasAuth || !state.openOrders) return false;
+	return state.openOrders.some(
+		(o) => o.is_buy_order && Number(o.type_id) === Number(r.typeId),
+	);
+}
+/* Expected units sold (or bought, for a melt) per day for a row:
+   capped by the steady daily volume, left after the queue ahead,
+   and by the quantity you actually plan to trade. This replaces the
+   old profit x whole-market-volume estimate, which assumed every
+   sale in the market was yours. */
+function expectedUnitsPerDay(r) {
+	const steady = Math.max(0, r.steadyVol != null ? r.steadyVol : r.volDay || 0);
+	if (!(steady > 0)) return 0;
+	const ahead = r.queueAhead || 0;
+	const planQty = r.heldHubQty > 0 ? r.heldHubQty : r.buyQtyPlan || 0;
+	const afterQueue = Math.max(0, steady - ahead);
+	// If the queue ahead exceeds one steady day, you still get some
+	// sales once it clears and on later days; take a quarter share of
+	// a day so a long queue lowers, but does not erase, the estimate.
+	const share = ahead > 0 ? Math.max(afterQueue, steady * 0.25) : steady;
+	return planQty > 0 ? Math.min(share, planQty) : share;
+}
 function buildRows(byType, hist) {
 	if (!state.hasAuth || state.docked !== true) return []; // no connected character docked here: no action you can perform
 	const fees = feesFor(state.hubIsUpwell);
@@ -2866,6 +2959,14 @@ function buildRows(byType, hist) {
 				.map((x) => [x.date, x.average, x.volume]);
 		}
 		const volDay = hs.volDay;
+		// Saved entries from before this change have no steady numbers:
+		// fall back to the mean volume, so old rows still rank sanely.
+		// Unknown steady numbers count as bad volume, never as good:
+		// an old saved entry (or a missing history) must not let a
+		// rare item pass the fresh-buy test on mean volume alone.
+		const steadyVol = hs.steadyVol != null ? hs.steadyVol : 0;
+		const activeDays30 = hs.activeDays30 != null ? hs.activeDays30 : 0;
+		const steadyScore = steadyScoreOf(volDay, steadyVol, activeDays30);
 		const avgDay =
 			hs.avgDay != null
 				? hs.avgDay
@@ -2873,7 +2974,6 @@ function buildRows(byType, hist) {
 					? buyBid
 					: (bestBuy + bestSell) / 2;
 		const competition = book.buys.length + book.sells.length;
-		const capital = buyCost * Math.max(1, Math.min(volDay || 1, 50));
 		const mine = myOpenTypes.has(tid);
 		const held = state.hasAuth && state.myTypes.has(tid);
 		// --- actual-action data: your orders/stock at this hub, and the price
@@ -2937,10 +3037,16 @@ function buildRows(byType, hist) {
 			profitUnit,
 			margin,
 			volDay,
+			steadyVol,
+			activeDays30,
+			steadyScore,
 			avgDay,
 			trend,
 			competition,
-			capital,
+			// Capital tied up by the planned buy (or by held stock's
+			// buy cost), used for profit per ISK tied up. Filled fully
+			// below, once planned quantities are final.
+			capital: 0,
 			mine,
 			held,
 			buyOrders: book.buys.length,
@@ -3007,9 +3113,43 @@ function buildRows(byType, hist) {
 		if (row.reprocess && row.reprocess.gainBuy > profitUnit) {
 			row.profitUnit = row.reprocess.gainBuy;
 			row.margin = buyCost > 0 ? row.reprocess.gainBuy / buyCost : 0;
-			row.iskPerDay = row.profitUnit * volDay;
-			row.capital = buyCost * Math.max(1, Math.min(volDay || 1, 50));
 		}
+		// --- Expected daily profit, steady volume, and time to sell ---
+		// Buys queue behind competitor volume at better or equal prices;
+		// sells queue behind competitor volume at lower or equal prices.
+		// Use the side that matches the planned action.
+		const heldPlan = heldHubQty > 0;
+		row.queueAhead = heldPlan
+			? queueAheadOf(book.sells, false, sellPriceForMe, mySellIds)
+			: queueAheadOf(book.buys, true, buyPriceForMe, myBuyIds);
+		row.expectedUnitsDay = expectedUnitsPerDay(row);
+		row.iskPerDay = row.profitUnit * row.expectedUnitsDay;
+		// Steady-volume preference: scale expected profit by the score
+		// (0.5..1), so a bursty item with the same mean volume ranks
+		// below an even one. A fresh buy with bad volume is blocked
+		// outright in buildActions (see hasBadVolumeForBuy).
+		row.score = row.iskPerDay * (0.5 + 0.5 * steadyScore);
+		// ISK tied up: planned buy cost, or held stock at buy cost.
+		const planQtyForCapital = heldPlan
+			? heldHubQty
+			: Math.max(1, row.buyQtyPlan || 1);
+		row.capital = buyCost * planQtyForCapital;
+		row.profitPerCapital =
+			row.capital > 0 ? row.iskPerDay / row.capital : 0;
+		// Days to clear the planned quantity at the steady daily rate.
+		const clearQty = heldPlan ? heldHubQty : row.buyQtyPlan || 0;
+		row.daysToSell =
+			clearQty > 0 && steadyVol > 0 ? clearQty / steadyVol : Infinity;
+		row.slowStock = row.daysToSell > 7;
+		row.badVolume = hasBadVolumeForBuy(row);
+		// Profit after one likely reprice. Flag only; never hide a row
+		// for this. A sell reprice costs the relist fee on the sell
+		// value; use the broker rate net of the relist discount.
+		const relistPerUnit =
+			Math.max(0, sellAsk) * fees.broker * (1 - fees.relistDiscount);
+		row.profitAfterReprice = row.profitUnit - relistPerUnit;
+		row.thinProfit =
+			row.profitUnit > 0 && row.profitAfterReprice <= 0;
 		const rowSteps = buildActions(row);
 		row.actionText = rowSteps.map((a) => `${a.text}`).join(" Then: ");
 		row.wideSpread = isExtremeSpread(buyBid, sellAsk, hs.refMedian); // flagged, not hidden
@@ -3030,9 +3170,12 @@ function buildRows(byType, hist) {
 			bv = b[state.sortKey];
 		const keyCmp =
 			(av < bv ? -1 : av > bv ? 1 : 0) * (state.sortDir === 1 ? 1 : -1);
-		if (state.sortKey === "iskPerDay")
+		if (state.sortKey === "score" || state.sortKey === "iskPerDay")
 			return (
-				ranks.get(a) - ranks.get(b) || keyCmp || b.profitUnit - a.profitUnit
+				ranks.get(a) - ranks.get(b) ||
+				keyCmp ||
+				(b.profitPerCapital || 0) - (a.profitPerCapital || 0) ||
+				b.profitUnit - a.profitUnit
 			);
 		return keyCmp || ranks.get(a) - ranks.get(b) || b.iskPerDay - a.iskPerDay;
 	});
@@ -3558,7 +3701,18 @@ function rowStepRank(r) {
 function sellFirstCmp(a, b, ranks) {
 	const ra = ranks ? ranks.get(a) : rowStepRank(a);
 	const rb = ranks ? ranks.get(b) : rowStepRank(b);
-	return ra - rb || b.iskPerDay - a.iskPerDay || b.profitUnit - a.profitUnit;
+	// Within a tier: score (daily profit shaped by steady volume),
+	// then profit per ISK tied up, then daily profit, then profit
+	// per unit. Slow, bursty stock therefore loses wallet money to
+	// even, fast stock with the same headline margin.
+	return (
+		ra - rb ||
+		(b.score != null ? b.score : b.iskPerDay) -
+			(a.score != null ? a.score : a.iskPerDay) ||
+		(b.profitPerCapital || 0) - (a.profitPerCapital || 0) ||
+		b.iskPerDay - a.iskPerDay ||
+		b.profitUnit - a.profitUnit
+	);
 }
 /* Split your wallet over the steps, buy-to-melt first — the same
    rule as applySlotBudget. A buy or sell that does not fully fit
@@ -3609,6 +3763,7 @@ function applyCapitalBudget(rows) {
 				.get(r)
 				.filter((a) => stepPriority(a) === tier && a.kind !== "wait");
 			for (const a of rawSteps) {
+				if ((r.badVolume || hasOpenBuyOrder(r)) && (a.kind === "buy" || (a.kind === "reprocess" && a.buyToMelt))) continue; // bad volume or buy order open: no buy money
 				if (a.kind === "buy" || (a.kind === "reprocess" && a.buyToMelt)) {
 					let q = qtyWithinCash(r, "buy", a.qty, a.price, tradeRemaining);
 					if (a.kind === "reprocess" && a.buyToMelt)
@@ -3696,6 +3851,9 @@ function applySlotBudget(rows) {
 	needing.sort(
 		(a, b) =>
 			slotRank.get(a) - slotRank.get(b) ||
+			(b.score != null ? b.score : b.iskPerDay) -
+				(a.score != null ? a.score : a.iskPerDay) ||
+			(b.profitPerCapital || 0) - (a.profitPerCapital || 0) ||
 			b.iskPerDay - a.iskPerDay ||
 			b.profitUnit - a.profitUnit,
 	);
@@ -3768,6 +3926,18 @@ function scheduleDelayRefresh(expiresAt) {
 		Math.max(250, expiresAt - Date.now() + 250),
 	);
 }
+/* A buy order is dead when it has had no fill for DEAD_ORDER_DAYS.
+   Fills are proven from the order itself: volume_total above
+   volume_remain means it filled at least once. A dead buy traps
+   wallet money and one order slot even when today's price looks
+   fine, so buildActions cancels it and slotsAfterCancels may reuse
+   its slot for a better order. */
+const DEAD_ORDER_DAYS = 10;
+function isDeadBuyOrder(o) {
+	if (!o || !o.is_buy_order) return false;
+	if ((o.volume_total | 0) !== (o.volume_remain | 0)) return false; // filled at least once
+	return daysOld(o.issued) >= DEAD_ORDER_DAYS;
+}
 function buildActions(r) {
 	/* Only actions the user can perform right now are returned:
 	 * - buy: docked + connected, a free order slot, wallet covers the full
@@ -3812,9 +3982,12 @@ function buildActions(r) {
 				? r.reprocess.perUnit - buyCost
 				: null; // melt only in full batches; a leftover buy cannot melt
 		const loses = net < 0 && !(meltNet != null && meltNet > 0);
+		const dead = isDeadBuyOrder(o);
 		const waitMs = operationWaitMs(o);
-		if (o.is_buy_order && loses) {
-			const text = `Cancel your buy at ${fmtIsk(o.price)} for ${fmtNum(o.volume_remain)} units. You would lose ${fmtIsk(Math.abs(net))} per unit at the sell price of ${fmtIsk(r.sellPriceForMe)}.`;
+		if (o.is_buy_order && (loses || dead)) {
+			const text = dead && !loses
+				? `Cancel your buy at ${fmtIsk(o.price)} for ${fmtNum(o.volume_remain)} units. It has had no fills for ${Math.round(daysOld(o.issued))} days, so it ties up ${fmtIsk(o.price * o.volume_remain)} and one order slot.`
+				: `Cancel your buy at ${fmtIsk(o.price)} for ${fmtNum(o.volume_remain)} units. You would lose ${fmtIsk(Math.abs(net))} per unit at the sell price of ${fmtIsk(r.sellPriceForMe)}.`;
 			if (waitMs > 0) {
 				scheduleDelayRefresh(Date.now() + waitMs);
 				steps.push(
@@ -3863,17 +4036,19 @@ function buildActions(r) {
 	}
 
 	// Fresh buy: only with a free slot, enough wallet for the minimum (1 unit),
-	// and a target price that still pays after fees (one tick above the best
+	// decent steady volume (see hasBadVolumeForBuy), and a target price that
+	// still pays after fees (one tick above the best
 	// competitor buy may not). Never when you already hold units at this hub:
 	// the sell step below is the action for stock in the hangar, and showing
 	// BUY too would ask for a second slot and a second purchase of an item
 	// you already have.
 	if (
-		!r.myBuyOrders.length &&
+		!hasOpenBuyOrder(r) &&
 		!r.mySellOrders.length &&
 		r.heldHubQty <= 0 &&
 		slotOk &&
-		r.buyQtyPlan > 0
+		r.buyQtyPlan > 0 &&
+		!r.badVolume
 	) {
 		const unitCost = r.buyPriceForMe * (1 + r.fees.broker);
 		const unitNet =
@@ -4002,6 +4177,16 @@ function buildActions(r) {
 				list: rp.list.map((m) => ({ ...m, qty: m.qtyPerUnit * qty })),
 				gain: rp.gainHeld * qty,
 			});
+	}
+	// Final guard: no buy or buy-to-melt step may survive bad volume
+	// or an open buy order for this item, even if a budget pass
+	// rebuilt the step. Selling or melting stock you already hold
+	// is not a buy and stays allowed.
+	if (r.badVolume || hasOpenBuyOrder(r)) {
+		for (let i = steps.length - 1; i >= 0; i--) {
+			const a = steps[i];
+			if (a.kind === "buy" || (a.kind === "reprocess" && a.buyToMelt)) steps.splice(i, 1);
+		}
 	}
 	for (const o of r.mySellOrders) {
 		if (
@@ -4189,6 +4374,9 @@ function renderTable() {
 		tr.querySelector(".badge.hold").hidden = r.mine || !r.held;
 		tr.querySelector(".badge.upwell").hidden = !state.hubIsUpwell;
 		tr.querySelector(".badge.stale").hidden = !r.wideSpread;
+		tr.querySelector(".badge.thin").hidden = !r.thinProfit;
+		tr.querySelector(".badge.slow").hidden = !r.slowStock;
+		tr.querySelector(".badge.badvol").hidden = !r.badVolume;
 		const myNote = [];
 		if (r.myBuyOrders.length)
 			myNote.push(
@@ -4500,6 +4688,26 @@ function showDetail(r) {
 	set("dlgMargin", fmtPct(r.margin, 2));
 	set("dlgVolDay", fmtNum(r.volDay));
 	set("dlgIskPerDay", fmtIsk(r.iskPerDay));
+	set(
+		"dlgProfitAfterReprice",
+		r.profitAfterReprice == null
+			? "—"
+			: fmtIsk(r.profitAfterReprice) + (r.thinProfit ? " (one reprice wipes out the gain)" : ""),
+		r.profitAfterReprice != null && r.profitAfterReprice >= 0 ? "pos" : "neg",
+	);
+	set(
+		"dlgDaysToSell",
+		isFinite(r.daysToSell) ? fmtNum(Math.ceil(r.daysToSell)) + " day(s)" : "unknown",
+	);
+	set(
+		"dlgSteadyScore",
+		fmtPct(r.steadyScore != null ? r.steadyScore : 0, 0) +
+			" (steady " +
+			fmtNum(r.steadyVol != null ? r.steadyVol : r.volDay) +
+			" / day, " +
+			fmtNum(r.activeDays30 || 0) +
+			" active days of 30)",
+	);
 	set("dlgCompeting", `${r.buyOrders} buy · ${r.sellOrders} sell`);
 	const showMelt = r.reprocess && (r.heldHubQty > 0 || r.reprocess.gainBuy > 0);
 	$("dlgMeltRows").hidden = !showMelt;

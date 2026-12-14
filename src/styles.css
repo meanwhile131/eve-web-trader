@@ -402,6 +402,18 @@ td.doaction {
 	background: #2d1240;
 	color: #d8a6ff;
 }
+.badge.thin {
+	background: #3d1a24;
+	color: #ff9db0;
+}
+.badge.slow {
+	background: #1f3a2d;
+	color: #8fd6ad;
+}
+.badge.badvol {
+	background: #3d1a24;
+	color: #ff9db0;
+}
 .badge.stale {
 	background: #33240d;
 	color: var(--warn);
