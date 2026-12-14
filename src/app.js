@@ -155,7 +155,7 @@ function plainFormatter(d) {
 		f = new Intl.NumberFormat("en-US", {
 			minimumFractionDigits: d,
 			maximumFractionDigits: d,
-			useGrouping: false, // no comma: for copy/paste and CSV (1234.50)
+			useGrouping: false, // no comma: for copy/paste (1234.50)
 		});
 		plainFormatters.set(d, f);
 	}
@@ -1627,8 +1627,7 @@ function updateSessionUI() {
 		).length;
 		$("charMeta").textContent +=
 			` · Corp items ${fmtNum(state.corpAssets.length)}` +
-			(del ? ` (${fmtNum(del)} in deliveries)` : "") +
-			" (counted for sells)";
+			(del ? ` (${fmtNum(del)} in deliveries)` : "");
 	} else if (state.corpAssetsError)
 		$("charMeta").textContent +=
 			" · Corp items not checked: " + state.corpAssetsError;
@@ -2345,7 +2344,6 @@ async function fetchMissingHistory(regionId, typeIds) {
 			if (state.byType) {
 				state.rows = buildRows(state.byType, state.histMap);
 				renderTable();
-				$("exportBtn").disabled = !state.rows.length;
 			}
 		}
 		return;
@@ -2361,7 +2359,6 @@ async function fetchMissingHistory(regionId, typeIds) {
 	state.histPending = true;
 	state.rows = [];
 	renderTable();
-	$("exportBtn").disabled = true;
 	try {
 		const hist = await fetchHistory(regionId, missing, (done, total) =>
 			progress(
@@ -2374,7 +2371,6 @@ async function fetchMissingHistory(regionId, typeIds) {
 		state.histPending = false;
 		state.rows = buildRows(state.byType, state.histMap);
 		renderTable();
-		$("exportBtn").disabled = !state.rows.length;
 		progress(1, "Done.");
 		const doneSeq = progSeq;
 		setTimeout(() => {
@@ -2520,7 +2516,6 @@ async function analyze() {
 		state.histPending = true;
 		state.rows = [];
 		renderTable();
-		$("exportBtn").disabled = true;
 		// No actions until the missing history has loaded (see
 		// histPending): rows from the browser store alone would change
 		// once the live history arrives. Fetch only the rest
@@ -2548,7 +2543,6 @@ async function analyze() {
 		state.histPending = true;
 		state.rows = [];
 		renderTable();
-		$("exportBtn").disabled = true;
 		const hist = await fetchHistory(state.regionId, candIds, (done, total) =>
 			progress(
 				0.72 + 0.16 * (total ? done / total : 1),
@@ -2562,7 +2556,6 @@ async function analyze() {
 		state.rows = buildRows(byType, state.histMap);
 		progress(0.97, "Rendering…");
 		renderTable();
-		$("exportBtn").disabled = !state.rows.length;
 		progress(
 			1,
 			`Done: ${state.rows.length} actions at ${state.hubName || state.hubId}.`,
@@ -2649,7 +2642,6 @@ async function applyFilters() {
 	}
 	state.rows = buildRows(state.byType, state.histMap);
 	renderTable();
-	$("exportBtn").disabled = !state.rows.length;
 	if (state.hasAuth) updateSessionUI();
 }
 function scheduleAnalyze() {
@@ -3462,7 +3454,7 @@ function sellFirstCmp(a, b, ranks) {
    back for repricing fees (see repriceReserve); reprice steps may,
    so a needed reprice is never starved by a fresh trade.
    The result is kept on the row (_buyQtyCap, _sellQtyCap,
-   _unaffordSteps), so the detail view and copy button show the same steps. */
+   _unaffordSteps), so the detail view shows the same steps. */
 function applyCapitalBudget(rows) {
 	const fullCap = tradingCapital();
 	const reserve = repriceReserve(null, fullCap);
@@ -3567,7 +3559,7 @@ function actionNeedsSlot(r, a) {
    best ISK/day wins. Rows past the limit lose only their new-order
    steps: a row with a reprice or cancel step stays, a row with nothing
    left is dropped. Rows keep their result in slotGranted, so the detail
-   view and the copy button (which call buildActions again) show the
+   view (which calls buildActions again) shows the
    same steps. */
 function applySlotBudget(rows) {
 	const free = slotsAfterCancels();
@@ -4118,11 +4110,6 @@ function renderTable() {
 			return b;
 		};
 		mk("Details", () => showDetail(r));
-		mk(
-			"Copy",
-			() => copyPrices(r),
-			"Copy the buy/sell/reprice steps to clipboard",
-		);
 		atd.appendChild(acts);
 		tr.appendChild(atd);
 		frag.appendChild(tr);
@@ -4269,38 +4256,6 @@ async function onActionClick(r, a) {
 	}
 }
 
-function copyPrices(r) {
-	const acts = buildActions(r);
-	if (!acts.length) {
-		toast("No action you can perform right now for " + r.name + ".");
-		return;
-	}
-	const stepsTxt = acts
-		.map((a, i) => `${i + 1}. ${actionVerb(a)}: ${a.text}`)
-		.join("\n");
-	const txt = `${r.name} (${r.typeId}) @ ${state.hubName || state.hubId}\nDo this:\n${stepsTxt}\nEst. profit/unit after fees: ${fmtIsk(r.profitUnit)} (${fmtPct(r.margin, 1)}) · vol/day ${fmtNum(r.volDay)}`;
-	const done = () => toast("Copied actions for " + r.name);
-	if (navigator.clipboard?.writeText)
-		navigator.clipboard
-			.writeText(txt)
-			.then(done)
-			.catch(() => fallbackCopy(txt, done));
-	else fallbackCopy(txt, done);
-}
-function fallbackCopy(txt, done) {
-	const ta = el("textarea");
-	ta.value = txt;
-	document.body.appendChild(ta);
-	ta.select();
-	try {
-		document.execCommand("copy");
-		done();
-	} catch {
-		toast(txt, 9000);
-	}
-	ta.remove();
-}
-
 /* ---------- detail panel ---------- */
 function showDetail(r) {
 	const dlg = $("itemDialog"),
@@ -4407,10 +4362,7 @@ function showDetail(r) {
         <dt>Orders competing</dt><dd>${r.buyOrders} buy · ${r.sellOrders} sell</dd>
         ${r.reprocess && (r.heldHubQty > 0 || r.reprocess.gainBuy > 0) ? `<dt>Melt yield (yours)</dt><dd>${fmtPct(r.reprocess.yieldPct / 100, 1)}</dd><dt>Value after melt / unit</dt><dd>${fmtIsk(r.reprocess.perUnit)}</dd><dt>Reprocessing tax / unit</dt><dd>${r.reprocess.taxRate > 0 ? fmtIsk(r.reprocess.taxPerUnit) + " (" + fmtPct(r.reprocess.taxRate, 2) + (r.reprocess.taxKnown ? "" : ", from sell prices") + ")" : state.hubIsUpwell ? "owner-set; assumed 0%" : fmtIsk(0)}</dd><dt>Sell as-is net / unit</dt><dd>${r.reprocess.netPerUnit == null ? "no sell order" : fmtIsk(r.reprocess.netPerUnit)}</dd><dt>Melt gain if held / unit</dt><dd class="${r.reprocess.gainHeld >= 0 ? "pos" : "neg"}">${fmtIsk(r.reprocess.gainHeld)}</dd><dt>Melt gain if bought / unit</dt><dd class="${r.reprocess.gainBuy >= 0 ? "pos" : "neg"}">${fmtIsk(r.reprocess.gainBuy)}</dd>` : ""}
       </dl>
-      <div class="row wrapgap" style="margin-top:10px">
-        <button type="button" class="btn mini primary" id="detCopy">Copy actions</button>
-        <button type="button" class="btn mini" id="detCsv">Copy row (CSV)</button>
-      </div></div>
+      </div>
       <div class="detbox"><h3>Fee breakdown (per unit, yours)</h3><dl class="kv">
         <dt>Broker fee</dt><dd>${fmtPct(fees.broker, 2)} (BR ${fees.brLvl})</dd>
         <dt>Sales tax</dt><dd>${fmtPct(fees.salesTax, 2)} (Accounting ${fees.accLvl})</dd>
@@ -4426,28 +4378,10 @@ function showDetail(r) {
         <strong>Top sells</strong><ul class="minilist">${bookHtml(r.book.sells, false)}</ul></div>
       <div class="detbox"><h3>Your position</h3>${myHtml}</div>
     </div>`;
-	$("detCopy").onclick = () => copyPrices(r);
 	document.querySelectorAll("#dlgBody [data-act]").forEach((b) => {
 		const a = buildActions(r)[Number(b.dataset.act)];
 		if (a) b.onclick = () => onActionClick(r, a);
 	});
-	$("detCsv").onclick = () => {
-		const csv = [
-			r.typeId,
-			r.name,
-			r.actionText || "",
-			aboveAvg(r, r.buyBid) || buyFarBelowAvg(r, r.buyBid) ? "" : r.buyBid,
-			belowAvg(r, r.sellAsk) || r.bestSell == null ? "" : r.sellAsk,
-			r.profitUnit,
-			r.margin,
-			r.volDay,
-			r.iskPerDay,
-			r.reprocess ? r.reprocess.perUnit : "",
-			r.reprocess ? r.reprocess.gainHeld : "",
-		].join(",");
-		if (navigator.clipboard?.writeText)
-			navigator.clipboard.writeText(csv).then(() => toast("CSV row copied"));
-	};
 	drawSpark($("spark"), r.hist);
 	if (typeof dlg.showModal === "function") dlg.showModal();
 }
@@ -4495,57 +4429,6 @@ function drawSpark(cv, hist) {
 	c.fillText(fmtIsk(min), 2, h - 8);
 	c.fillText(pts[0].x.slice(5), X(0), h - 2);
 	c.fillText(pts[pts.length - 1].x.slice(5), X(pts.length - 1) - 36, h - 2);
-}
-
-/* ---------- CSV export ---------- */
-function exportCsv() {
-	const head =
-		"type_id,item,do_this_now,buy_qty_plan,buy_price_for_you,sell_qty_plan,sell_price_for_you,best_buy,suggested_buy,best_sell,suggested_sell,profit_per_unit,margin_pct,vol_per_day,est_isk_per_day,capital_1day,orders_at_hub,trend,you_hold,order_open,reprocess_value_per_unit,reprocess_gain_per_unit,melt_yield_pct";
-	const lines = state.rows.map((r) =>
-		[
-			r.typeId,
-			'"' + r.name.replace(/"/g, '""') + '"',
-			'"' + (r.actionText || "").replace(/"/g, '""') + '"',
-			aboveAvg(r, r.buyPriceForMe) || buyFarBelowAvg(r, r.buyPriceForMe)
-				? 0
-				: r.buyQtyPlan,
-			aboveAvg(r, r.buyPriceForMe) || buyFarBelowAvg(r, r.buyPriceForMe)
-				? ""
-				: r.buyPriceForMe,
-			belowAvg(r, r.sellPriceForMe) || r.bestSell == null ? 0 : r.sellQtyPlan,
-			belowAvg(r, r.sellPriceForMe) || r.bestSell == null
-				? ""
-				: r.sellPriceForMe,
-			r.bestBuy,
-			aboveAvg(r, r.buyBid) || buyFarBelowAvg(r, r.buyBid) ? "" : r.buyBid,
-			r.bestSell,
-			belowAvg(r, r.sellAsk) || r.bestSell == null ? "" : r.sellAsk,
-			fmtPlain(r.profitUnit, 2),
-			fmtPlain(r.margin * 100, 2),
-			fmtPlain(r.volDay, 1),
-			fmtPlain(r.iskPerDay, 0),
-			fmtPlain(r.capital, 0),
-			r.competition,
-			r.trend,
-			r.held ? 1 : 0,
-			r.mine ? 1 : 0,
-			r.reprocess ? fmtPlain(r.reprocess.perUnit, 2) : "",
-			r.reprocess
-				? fmtPlain(
-						r.heldHubQty > 0 ? r.reprocess.gainHeld : r.reprocess.gainBuy,
-						2,
-					)
-				: "",
-			r.reprocess ? fmtPlain(r.reprocess.yieldPct, 1) : "",
-		].join(","),
-	);
-	const blob = new Blob([[head, ...lines].join("\n")], { type: "text/csv" });
-	const a = el("a");
-	a.href = URL.createObjectURL(blob);
-	a.download = `station-trading-${state.hubId}-${new Date().toISOString().slice(0, 10)}.csv`;
-	a.click();
-	setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-	toast("CSV exported (" + state.rows.length + " rows)");
 }
 
 /* ---------- wiring ---------- */
@@ -4616,7 +4499,6 @@ function bind() {
 		}
 	});
 	$("forgetBtn").addEventListener("click", forgetSession);
-	$("exportBtn").addEventListener("click", exportCsv);
 }
 
 /* restore remembered session (refresh token only, if user opted in) */
