@@ -358,6 +358,77 @@ function freeOrderSlots() {
 	const total = orderSlots();
 	return total == null ? null : Math.max(0, total - state.openOrders.length);
 }
+/* Slots the plan may use for new orders: slots free now, plus one per
+   open buy order at this hub that this plan cancels for real (the
+   same test buildActions uses: it loses on a sell as-is and on a
+   melt). A cancel frees its slot in the game at once, so a new
+   order later in the same plan may use it, after you cancel first.
+   A WAIT cancel frees none: the game still refuses it. The pill and
+   the list text keep the plain free count; only the plan uses this
+   larger count. Cached per market load and order list: buildActions
+   runs many times per load and both references change on a reload. */
+let _freesCache = { byType: null, openOrders: null, value: null };
+function slotsAfterCancels() {
+	const total = orderSlots();
+	if (total == null) return null;
+	const freeNow = Math.max(0, total - state.openOrders.length);
+	if (!state.hasAuth || !state.openOrders.length) return freeNow;
+	if (
+		_freesCache.byType === state.byType &&
+		_freesCache.openOrders === state.openOrders
+	) return _freesCache.value;
+	const fees = feesFor(state.hubIsUpwell);
+	const matCache = new Map();
+	const mySellByType = new Map();
+	for (const o of state.openOrders) {
+		if (o.location_id !== state.hubId || o.is_buy_order) continue;
+		let g = mySellByType.get(o.type_id);
+		if (!g) mySellByType.set(o.type_id, (g = []));
+		g.push(o);
+	}
+	let frees = 0;
+	for (const o of state.openOrders) {
+		if (!o.is_buy_order || o.location_id !== state.hubId) continue;
+		const book = state.byType && state.byType.get(o.type_id);
+		if (!book) continue;
+		if (operationWaitMs(o)) continue; // WAIT cancel: frees nothing yet
+		const buyCost = o.price * (1 + fees.broker);
+		const mySells = mySellByType.get(o.type_id) || [];
+		const mySellIds = new Set(mySells.map((s) => s.order_id));
+		const bestSell = bestOf(book.sells, false);
+		const bestSellExMe = bestOf(
+			book.sells.filter((s) => !mySellIds.has(s.order_id)),
+			false,
+		);
+		const sellTargetExMe =
+			bestSellExMe != null ? undercut(bestSellExMe) : null;
+		const myLowSell = mySells.length
+			? Math.min(...mySells.map((s) => s.price))
+			: null;
+		const bestBuy = bestOf(book.buys, true);
+		const sellAsk =
+			bestSell == null ? overbid(bestBuy ?? o.price) : undercut(bestSell);
+		const sellPriceForMe =
+			myLowSell == null
+				? (sellTargetExMe ?? sellAsk)
+				: sellTargetExMe == null
+					? myLowSell
+					: Math.min(myLowSell, sellTargetExMe);
+		const net =
+			sellPriceForMe * (1 - fees.salesTax - fees.broker) - buyCost;
+		const melt = reprocessValue(
+			{ typeId: o.type_id, fees },
+			state.byType,
+			matCache,
+		);
+		const meltNet =
+			melt && melt.portion === 1 ? melt.perUnit - buyCost : null;
+		if (net < 0 && !(meltNet != null && meltNet > 0)) frees++; // same test as the cancel step
+	}
+	const value = Math.min(total, freeNow + frees);
+	_freesCache = { byType: state.byType, openOrders: state.openOrders, value };
+	return value;
+}
 /* CCP price tick: the grid keeps at most 4 significant figures (e.g. at
    ~1,000,000 ISK the tick is 1,000 ISK, but just below it is 100 ISK,
    so 999,900 is one tick under 1,000,000). Minimum tick is 0.01 ISK. */
@@ -1839,10 +1910,13 @@ function renderListInfo(count) {
 		return;
 	}
 	const free = freeOrderSlots();
+	const afterCancel = slotsAfterCancels();
 	const slotText =
 		free == null
 			? ""
-			: ` New buy-to-melt orders win free slots over new sells and buys; ${free} free slot${free === 1 ? "" : "s"} in all.`;
+			: afterCancel > free
+				? ` New buy-to-melt orders win free slots over new sells and buys; ${free} free slot${free === 1 ? "" : "s"} now, and ${afterCancel} after you cancel the buy orders the plan tells you to cancel. Cancel those first, then place the new orders.`
+				: ` New buy-to-melt orders win free slots over new sells and buys; ${free} free slot${free === 1 ? "" : "s"} in all.`;
 	t.textContent = `All ${count} item(s) with an action you can do now within your free slots and your wallet. Order: buy-to-melt first, then melt or sell of stock you hold, then best ISK/day. Buys use only the wallet left after buy-to-melt and held stock, and new trades keep back cash for repricing fees.${slotText}`;
 }
 function prefilterCandidates(byType) {
@@ -3174,6 +3248,14 @@ function aboveAvg(r, price) {
 function belowAvg(r, price) {
 	return r.avgDay != null && price < r.avgDay;
 }
+/* A buy far below the traded average is not a bargain. It is a junk
+   buy order that no seller will fill (Karura at Jita: top buy
+   1,299,000 ISK against ~14B ISK trades). aboveAvg blocks a buy
+   above the average; this blocks the mirror case, with the same 3x
+   factor isExtremeSpread uses. No average means no guard, as above. */
+function buyFarBelowAvg(r, price) {
+	return r.avgDay != null && price > 0 && price < r.avgDay / 3;
+}
 /* Cash a step needs from your wallet right now, before any sale money
    comes back. A fresh buy locks the full price in escrow plus the
    broker fee. A fresh sell pays the broker fee now. A buy reprice pays
@@ -3437,11 +3519,8 @@ function actionNeedsSlot(r, a) {
    view and the copy button (which call buildActions again) show the
    same steps. */
 function applySlotBudget(rows) {
-	const free = freeOrderSlots();
+	const free = slotsAfterCancels();
 	if (free == null) return;
-	// Steps built once per row. Before, each row was built two or three
-	// times here (filter, rank, and again below), and buildActions
-	// also ran per row in applyCapitalBudget and renderTable.
 	const stepsOf = new Map(rows.map((r) => [r, buildActions(r)]));
 	const needing = rows.filter((r) =>
 		stepsOf.get(r).some((a) => actionNeedsSlot(r, a)),
@@ -3548,7 +3627,7 @@ function buildActions(r) {
 	 *   with the time left instead of as an action you can do now. */
 	const steps = [];
 	if (!state.hasAuth || state.docked !== true || !state.hubId) return steps;
-	const freeSlots = freeOrderSlots() ?? 0;
+	const freeSlots = slotsAfterCancels() ?? 0;
 	const slotOk = freeSlots > 0 && r.slotGranted !== false;
 	// A sell with no sell order open yet is a NEW order: it needs a slot,
 	// even if slotGranted was never set (a row built before applySlotBudget).
@@ -3562,13 +3641,23 @@ function buildActions(r) {
 		actionUpfrontCost(r, a) <= cap &&
 		!(deniedSteps && deniedSteps.has(stepKey(a)));
 
-	// Your buy orders: reprice only if beaten; cancel only if it loses money.
+	// Your buy orders: reprice only if beaten; cancel only if it loses
+	// money on every plan: sell as-is AND buy-to-melt. A buy placed for
+	// the melt (Synth X-Instinct Booster) can lose on the sell flip yet
+	// pay after melting, so a sell-only test told the user to cancel
+	// the order the tool itself had just told him to place.
 	for (const o of r.myBuyOrders) {
+		const buyCost = o.price * (1 + r.fees.broker);
 		const net =
 			r.sellPriceForMe * (1 - r.fees.salesTax - r.fees.broker) -
-			o.price * (1 + r.fees.broker);
+			buyCost;
+		const meltNet =
+			r.reprocess && r.reprocess.portion === 1
+				? r.reprocess.perUnit - buyCost
+				: null; // melt only in full batches; a leftover buy cannot melt
+		const loses = net < 0 && !(meltNet != null && meltNet > 0);
 		const waitMs = operationWaitMs(o);
-		if (o.is_buy_order && net < 0) {
+		if (o.is_buy_order && loses) {
 			const text = `Cancel your buy at ${fmtIsk(o.price)} for ${fmtNum(o.volume_remain)} units. You would lose ${fmtIsk(Math.abs(net))} per unit at the sell price of ${fmtIsk(r.sellPriceForMe)}.`;
 			if (waitMs > 0) {
 				scheduleDelayRefresh(Date.now() + waitMs);
@@ -3592,7 +3681,8 @@ function buildActions(r) {
 		} else if (
 			r.buyTargetExMe != null &&
 			o.price < r.buyTargetExMe &&
-			!aboveAvg(r, r.buyPriceForMe)
+			!aboveAvg(r, r.buyPriceForMe) &&
+			!buyFarBelowAvg(r, r.buyPriceForMe)
 		) {
 			const st = {
 				kind: "reprice-buy",
@@ -3646,7 +3736,7 @@ function buildActions(r) {
 		const hasSell = r.bestSell != null;
 		const sellPays = hasSell && unitNet > 0;
 		const meltPays = r.reprocess && r.reprocess.perUnit - unitCost > 0;
-		if (qty > 0 && meltPays && (!sellPays || r.reprocess.perUnit - unitCost > unitNet) && !aboveAvg(r, r.buyPriceForMe)) {
+		if (qty > 0 && meltPays && (!sellPays || r.reprocess.perUnit - unitCost > unitNet) && !aboveAvg(r, r.buyPriceForMe) && !buyFarBelowAvg(r, r.buyPriceForMe)) {
 			// Buy before reprocessing. If selling as-is also pays, the
 			// text says so; the buy step stays the comparison, not a
 			// second order to place.
@@ -3666,7 +3756,7 @@ const taxTxt = rp.taxRate > 0 ? ` Reprocessing tax here: ${fmtPct(rp.taxRate, 2)
 				list: rp.list.map((m) => ({ ...m, qty: m.qtyPerUnit * qty })),
 				gain: meltUnitGain * qty,
 			});
-		} else if (qty > 0 && sellPays && !aboveAvg(r, r.buyPriceForMe)) {
+		} else if (qty > 0 && sellPays && !aboveAvg(r, r.buyPriceForMe) && !buyFarBelowAvg(r, r.buyPriceForMe)) {
 			steps.push({
 				kind: "buy",
 				qty,
@@ -4180,7 +4270,7 @@ function showDetail(r) {
 				? myOrders
 						.map(
 							(o) =>
-								`<li>${o.is_buy_order ? "BUY" : "SELL"} ${fmtIsk(o.price)} × ${fmtNum(o.volume_remain)} — issued ${esc(o.issued.slice(0, 10))} (${Math.round(daysOld(o.issued))}d ago). Suggested: ${o.is_buy_order ? (aboveAvg(r, r.buyBid) ? "— (above the average price)" : fmtIsk(r.buyBid)) : belowAvg(r, r.sellAsk) ? "— (below the average price)" : fmtIsk(r.sellAsk)}.${o.is_buy_order && o.price < r.buyBid ? " <span class='neg'>You're undercut — raise or wait.</span>" : ""}${!o.is_buy_order && o.price > r.sellAsk ? " <span class='neg'>You're overpriced — undercut to win sales.</span>" : ""}${operationWaitMs(o) > 0 ? " <span class='neg'>Operation delay: you can change or cancel this order in " + fmtWait(operationWaitMs(o)) + ".</span>" : ""}</li>`,
+								`<li>${o.is_buy_order ? "BUY" : "SELL"} ${fmtIsk(o.price)} × ${fmtNum(o.volume_remain)} — issued ${esc(o.issued.slice(0, 10))} (${Math.round(daysOld(o.issued))}d ago). Suggested: ${o.is_buy_order ? (aboveAvg(r, r.buyBid) ? "— (above the average price)" : buyFarBelowAvg(r, r.buyBid) ? "— (far below the average price)" : fmtIsk(r.buyBid)) : belowAvg(r, r.sellAsk) ? "— (below the average price)" : fmtIsk(r.sellAsk)}.${o.is_buy_order && o.price < r.buyBid ? " <span class='neg'>You're undercut — raise or wait.</span>" : ""}${!o.is_buy_order && o.price > r.sellAsk ? " <span class='neg'>You're overpriced — undercut to win sales.</span>" : ""}${operationWaitMs(o) > 0 ? " <span class='neg'>Operation delay: you can change or cancel this order in " + fmtWait(operationWaitMs(o)) + ".</span>" : ""}</li>`,
 						)
 						.join("")
 				: "<li>No open order of yours on this item.</li>") +
@@ -4235,7 +4325,7 @@ function showDetail(r) {
 					: '<p class="muted small">No action you can perform right now for this item.</p>'
 			}</div><h3>Suggested action</h3><dl class="kv">
         <dt>Best buy now</dt><dd>${fmtIsk(r.bestBuy)}</dd>
-        <dt>Your buy bid</dt><dd>${aboveAvg(r, r.buyBid) ? "— (above the average price)" : fmtIsk(r.buyBid)}</dd>
+        <dt>Your buy bid</dt><dd>${aboveAvg(r, r.buyBid) ? "— (above the average price)" : buyFarBelowAvg(r, r.buyBid) ? "— (far below the average price)" : fmtIsk(r.buyBid)}</dd>
         <dt>Lowest sell now</dt><dd>${r.bestSell == null ? "no sell order" : fmtIsk(r.bestSell)}</dd>
         <dt>Your sell ask</dt><dd>${r.bestSell == null ? "no sell order" : belowAvg(r, r.sellAsk) ? "— (below the average price)" : fmtIsk(r.sellAsk)}</dd>
         <dt>Est. profit / unit</dt><dd class="${r.profitUnit >= 0 ? "pos" : "neg"}">${fmtIsk(r.profitUnit)}</dd>
@@ -4274,7 +4364,7 @@ function showDetail(r) {
 			r.typeId,
 			r.name,
 			r.actionText || "",
-			aboveAvg(r, r.buyBid) ? "" : r.buyBid,
+			aboveAvg(r, r.buyBid) || buyFarBelowAvg(r, r.buyBid) ? "" : r.buyBid,
 			belowAvg(r, r.sellAsk) || r.bestSell == null ? "" : r.sellAsk,
 			r.profitUnit,
 			r.margin,
@@ -4342,12 +4432,12 @@ function exportCsv() {
 			r.typeId,
 			'"' + r.name.replace(/"/g, '""') + '"',
 			'"' + (r.actionText || "").replace(/"/g, '""') + '"',
-			aboveAvg(r, r.buyPriceForMe) ? 0 : r.buyQtyPlan,
-			aboveAvg(r, r.buyPriceForMe) ? "" : r.buyPriceForMe,
+			aboveAvg(r, r.buyPriceForMe) || buyFarBelowAvg(r, r.buyPriceForMe) ? 0 : r.buyQtyPlan,
+			aboveAvg(r, r.buyPriceForMe) || buyFarBelowAvg(r, r.buyPriceForMe) ? "" : r.buyPriceForMe,
 				belowAvg(r, r.sellPriceForMe) || r.bestSell == null ? 0 : r.sellQtyPlan,
 				belowAvg(r, r.sellPriceForMe) || r.bestSell == null ? "" : r.sellPriceForMe,
 			r.bestBuy,
-			aboveAvg(r, r.buyBid) ? "" : r.buyBid,
+			aboveAvg(r, r.buyBid) || buyFarBelowAvg(r, r.buyBid) ? "" : r.buyBid,
 			r.bestSell,
 			belowAvg(r, r.sellAsk) || r.bestSell == null ? "" : r.sellAsk,
 			fmtPlain(r.profitUnit, 2),
