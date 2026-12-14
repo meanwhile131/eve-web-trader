@@ -898,6 +898,7 @@ async function refreshHistories() {
 		]),
 	];
 	if (!candIds.length) return;
+	noteHistPriority(candIds); // current candidates win a full-store prune
 	// No actions until the missing history has loaded (see
 	// histPending): rows from the store alone would change once the
 	// live history arrives. The rest loads in the foreground
@@ -928,13 +929,17 @@ async function autoRefreshTick() {
 		// gets back, or from the cache entry that is still fresh.
 		for (const g of due) dueAtByGroup.delete(g);
 		updateRefreshPill();
+		// Pricing data first: a slow character or corporation load must
+		// not sit in front of new order and market prices. The character
+		// load rebuilds the table when it lands, so rows still end up
+		// with the fresh wallet and assets.
 		for (const g of [
 			"orders",
+			"market",
+			"history",
 			"char",
 			"corp",
 			"structure",
-			"market",
-			"history",
 		].filter((x) => due.includes(x))) {
 			try {
 				await refreshGroup(g);
@@ -1731,9 +1736,84 @@ function forgetSession() {
 }
 
 /* ---------- names / types ---------- */
+/* Item names in the browser store (localStorage), so a page refresh
+   does not ask EVE for the same names again. One entry per ID:
+   {id: [name, category?]}. Names come from EVE and do not change in
+   practice, so entries have no expiry. Only real names are saved,
+   never the "Type {id}" fallback resolveNames uses after a failed
+   request: a saved fallback would block a later real lookup. The
+   store is capped. When it is full, the oldest entries drop first
+   (Map order is insertion order), except IDs asked for in the
+   current load, which are re-inserted newest here (see touchName).
+   Nothing here carries a token, and forgetting the token does not
+   clear it: names are public game data, not character data. If the
+   browser blocks storage or the store is full, resolveNames falls
+   back to the in-memory map only, as before. */
+const NAMES_LS_KEY = "sta.names." + COMPAT + ".v1";
+const NAMES_STORE_MAX = 4200000; // about 4 MB of text; the browser stops near 5 MB
+let namesStoreLoaded = false;
+function loadNamesStore() {
+	if (namesStoreLoaded) return;
+	namesStoreLoaded = true;
+	try {
+		const raw = localStorage.getItem(NAMES_LS_KEY);
+		if (!raw) return;
+		const parsed = JSON.parse(raw);
+		if (!parsed || typeof parsed !== "object") return;
+		for (const [id, v] of Object.entries(parsed)) {
+			const n = Number(id);
+			if (!isFinite(n) || !Array.isArray(v) || typeof v[0] !== "string")
+				continue;
+			if (state.names.has(n)) continue;
+			state.names.set(n, v[0]);
+			if (v[1]) state.nameCats.set(n, v[1]);
+		}
+	} catch {
+		/* blocked or bad data: start empty, in-memory only */
+	}
+}
+function saveNamesStore() {
+	try {
+		const out = {};
+		for (const [id, name] of state.names) {
+			if (typeof name !== "string" || name.length === 0) continue;
+			if (name === "Type " + id) continue; // fallback, not a real name
+			const cat = state.nameCats.get(id);
+			out[id] = cat ? [name, cat] : [name];
+		}
+		let text = JSON.stringify(out);
+		// Over the cap: drop oldest entries (insertion order) until it fits.
+		while (text.length > NAMES_STORE_MAX && state.names.size) {
+			const oldest = state.names.keys().next().value;
+			if (oldest === undefined) break;
+			state.names.delete(oldest);
+			state.nameCats.delete(oldest);
+			delete out[oldest];
+			text = JSON.stringify(out);
+		}
+		localStorage.setItem(NAMES_LS_KEY, text);
+	} catch {
+		/* storage blocked or full: keep the in-memory cache only */
+	}
+}
+/* Mark a saved name as used now, so the cap drops truly unused names
+   first. Re-inserting moves it to the newest end of the Map. */
+function touchName(id) {
+	if (!state.names.has(id)) return;
+	const name = state.names.get(id),
+		cat = state.nameCats.get(id);
+	state.names.delete(id);
+	state.names.set(id, name);
+	if (cat) {
+		state.nameCats.delete(id);
+		state.nameCats.set(id, cat);
+	}
+}
 async function resolveNames(ids, onProgress) {
 	// /universe/names only takes 32-bit IDs; larger IDs (structures) are
 	// named by their detail endpoints instead (see structureInfo).
+	loadNamesStore();
+	for (const i of new Set(ids)) touchName(i);
 	const missing = [...new Set(ids)].filter(
 		(i) => !state.names.has(i) && i <= 2147483647,
 	);
@@ -1763,6 +1843,7 @@ async function resolveNames(ids, onProgress) {
 				state.names.set(n.id, n.name);
 				if (n.category) state.nameCats.set(n.id, n.category);
 			}
+			saveNamesStore();
 			if (onProgress) onProgress(Math.min(total, k + chunk.length), total);
 		} catch {
 			/* fall back to ids */
@@ -1974,11 +2055,14 @@ function nextHistoryExpiry() {
 	return d.getTime();
 }
 /* Market history in the browser store, so a page refresh does not fetch
-   and parse it all again. The store keeps only the numbers the table
-   needs (volDay, avgDay, refMedian, trend) plus the last 30 daily
-   averages and volumes for the detail chart. It does not keep the full
-   ESI rows. With 14,367 candidates, the full rows overflow the store
-   and the prune pass then re-reads them all on every save.
+   and parse it all again. The store keeps only the four numbers the
+   table needs (volDay, avgDay, refMedian, trend). It does not keep the
+   full ESI rows, and it does not keep the 30-day chart points either:
+   those points were about 90% of each entry (about 1,000 bytes each
+   with the spark, about 75 bytes without), so only about 4,000 of
+   12,000 candidates fit under the store cap and the rest were fetched
+   again on every refresh. The chart now loads its one item on demand
+   when the detail dialog opens (see showDetail).
    ESI rebuilds market history once a day
    at 11:05 UTC, so an entry is valid only until the next 11:05 UTC
    (the ESI Expires header, when present, sets that time). After
@@ -1987,7 +2071,7 @@ function nextHistoryExpiry() {
    Nothing here carries a token, and forgetting the token does not
    clear it: history is public market data for the game, not for a
    character. */
-const HIST_LS_KEY = "sta.history." + COMPAT + ".v1";
+const HIST_LS_KEY = "sta.history." + COMPAT + ".v2";
 // One region per store: a refresh loses every other region's history.
 // The key carries the region, so items in regions you visit stay cached.
 const histKey = (regionId) => HIST_LS_KEY + "." + regionId;
@@ -2007,10 +2091,11 @@ function compactHistory(h) {
 /* One small entry per item: the computed numbers plus the last 30 days
    for the chart. Old saved format {d:[...]} is read by histFromStore. */
 function statsEntry(h) {
-	// One pass for the numbers and the last 30 days. Before, this ran
-	// histStats (two passes, each row's date parsed twice), trendOf and
-	// compactHistory over the same rows, and buildRows then ran all
-	// three again on the full rows storeHistoryEntry handed back.
+	// One pass for the numbers. Before, this ran histStats (two passes,
+	// each row's date parsed twice), trendOf and compactHistory over
+	// the same rows, and buildRows then ran all three again. The trend
+	// is computed inline so the last 14 rows stay in hand. No spark
+	// (chart points) is stored: see the store comment above.
 	const DAY = 86400000,
 		now = Date.now(),
 		cut30 = now - 30 * DAY,
@@ -2043,18 +2128,11 @@ function statsEntry(h) {
 			trend = chg > 0.02 ? 1 : chg < -0.02 ? -1 : 0;
 		}
 	}
-	const spark = [];
-	for (let i = Math.max(0, rows.length - 30); i < rows.length; i++) {
-		const x = rows[i];
-		if (x && x.date && isFinite(x.average))
-			spark.push([x.date, x.average, x.volume || 0]);
-	}
 	return {
 		volDay: vol30 / 30,
 		avgDay: vol30 > 0 ? wsum30 / vol30 : refMedian,
 		refMedian,
 		trend,
-		spark,
 	};
 }
 function histFromStore(e) {
@@ -2091,6 +2169,17 @@ function loadHistStore(regionId) {
 	}
 	return histStore;
 }
+/* Rank of each type in the current candidate list (lower is better:
+   held and profitable items come first). A full store keeps these
+   first. Every entry used to share the same daily expiry, so the old
+   tie-break (earliest expiry) deleted items at random and about
+   8,000 of 12,000 candidates had to be fetched again on each refresh.
+   Set on every load (see noteHistPriority); empty on the first load
+   from a saved store, where the saved rank in each entry is used. */
+let histPriority = new Map(); // tid -> rank in the current candidate list
+function noteHistPriority(typeIds) {
+	histPriority = new Map((typeIds || []).map((tid, i) => [tid, i]));
+}
 function pruneHistStore(store, now) {
 	let total = 0;
 	const entries = [];
@@ -2104,9 +2193,24 @@ function pruneHistStore(store, now) {
 		const size = histEntryBytes(e);
 		total += size;
 		sizes[tid] = size;
-		entries.push({ tid, u: e.u });
+		const live = histPriority.get(Number(tid));
+		const rank = live != null ? live : e.p;
+		entries.push({
+			tid,
+			u: e.u,
+			// Current candidates first, then the rank they had when
+			// saved (or no rank: last), then soonest expiry.
+			g: live != null ? 0 : 1,
+			r: isFinite(rank) ? rank : Infinity,
+		});
 	}
-	entries.sort((a, b) => a.u - b.u); // drop the entries that go stale first
+	// Drop order, worst first: non-candidates before current ones,
+	// worse rank before better, soonest expiry first among equals.
+	entries.sort((a, b) => {
+		if (a.g !== b.g) return b.g - a.g;
+		if (a.r !== b.r) return a.r > b.r ? -1 : 1;
+		return a.u - b.u;
+	});
 	for (const e of entries) {
 		if (total <= HIST_STORE_MAX) break;
 		delete store[e.tid];
@@ -2137,9 +2241,20 @@ function saveHistStore(regionId, prune = true) {
 		}
 		// Over the cap after prune (prune already sizes entries; this
 		// is only the store overhead). Delete by tracked size without
-		// re-stringifying: drop soonest-expiring until the saved size
-		// estimate fits, then write once.
-		const order = Object.keys(store).sort((x, y) => store[x].u - store[y].u);
+		// re-stringifying: drop by the same rank order prune uses.
+		const order = Object.keys(store).sort((x, y) => {
+			const ex = store[x],
+				ey = store[y];
+			const lx = histPriority.get(Number(x)),
+				ly = histPriority.get(Number(y));
+			const rx = lx != null ? lx : isFinite(ex.p) ? ex.p : Infinity;
+			const ry = ly != null ? ly : isFinite(ey.p) ? ey.p : Infinity;
+			const gx = lx != null ? 0 : 1,
+				gy = ly != null ? 0 : 1;
+			if (gx !== gy) return gy - gx;
+			if (rx !== ry) return rx > ry ? -1 : 1;
+			return (ex.u || 0) - (ey.u || 0);
+		});
 		let estimate = text.length;
 		for (const tid of order) {
 			if (estimate <= HIST_STORE_MAX) break;
@@ -2155,9 +2270,10 @@ function saveHistStore(regionId, prune = true) {
 function storeHistoryEntry(regionId, tid, until, data) {
 	const store = loadHistStore(regionId);
 	const st = statsEntry(data);
-	store[tid] = { u: until, ...st };
+	const rank = histPriority.get(Number(tid));
+	store[tid] = { u: until, ...st, ...(isFinite(rank) ? { p: rank } : {}) };
 	histStoreDirty = true;
-	// The stats entry itself: { volDay, avgDay, refMedian, trend, spark }.
+	// The stats entry itself: { volDay, avgDay, refMedian, trend }.
 	// buildRows reads it directly instead of recomputing the numbers
 	// from the full rows. Before, this returned compactHistory(data),
 	// so every fresh item paid for the stats twice.
@@ -2197,6 +2313,7 @@ async function fetchHistory(regionId, typeIds, onProgress) {
 	}
 }
 async function fetchHistoryInner(regionId, typeIds, onProgress) {
+	if (!histPriority.size) noteHistPriority(typeIds); // direct calls: rank what is being fetched
 	// 12 history requests at a time. Before, 4 at a time capped the
 	// load at roughly 1,000 items a second while each request took a
 	// quarter of a second. The rate-limit guards below still stop the
@@ -2523,6 +2640,7 @@ async function analyze() {
 		// The missing history then loads in the foreground (awaited),
 		// so it cannot run beside a second load and fight over the bar.
 		const seeded = seedHistoryFromStore(state.regionId, candIds);
+		noteHistPriority(candIds); // current candidates win a full-store prune
 		const hadCachedRows = seeded.filled > 0;
 		if (hadCachedRows) {
 			state.byType = byType;
@@ -2626,6 +2744,7 @@ async function applyFilters() {
 		...prefilterCandidates(state.byType),
 		...heldTypeIds(state.byType),
 	]);
+	noteHistPriority([...wanted]); // current candidates win a full-store prune
 	if (state.analyzing) {
 		// analyze() owns the table now and hides actions until its
 		// history has loaded; do not rebuild rows over it.
@@ -2740,10 +2859,13 @@ function buildRows(byType, hist) {
 		// h is either raw ESI rows (fresh fetch) or a stored stats entry.
 		// Stored entries carry the numbers; raw rows compute them here.
 		let hs, trend, sparkPts;
-		if (h && isFinite(h.volDay) && h.spark) {
+		if (h && isFinite(h.volDay)) {
+			// Stored numbers-only entry: no chart points are saved (see
+			// the history store comment), so the chart stays empty here
+			// and loads on demand when the detail dialog opens.
 			hs = h;
 			trend = h.trend || 0;
-			sparkPts = h.spark;
+			sparkPts = h.spark || [];
 		} else {
 			hs = histStats(h || []);
 			trend = trendOf(h || []);
@@ -4382,8 +4504,33 @@ function showDetail(r) {
 		const a = buildActions(r)[Number(b.dataset.act)];
 		if (a) b.onclick = () => onActionClick(r, a);
 	});
+	/* The chart points are not in the saved store (they made each entry
+	   about 13 times larger). Load this one item's history only when its
+	   detail dialog opens, and draw when it arrives. */
 	drawSpark($("spark"), r.hist);
+	if (!r.hist.length && state.regionId) {
+		const cv = $("spark"),
+			typeId = r.typeId,
+			regionId = state.regionId;
+		loadChartPoints(regionId, typeId).then((pts) => {
+			if (pts.length && cv.isConnected) drawSpark(cv, pts);
+		});
+	}
 	if (typeof dlg.showModal === "function") dlg.showModal();
+}
+/* Load one item's chart points on demand (they are not saved; see the
+   history store comment). Used by the detail dialog only. */
+async function loadChartPoints(regionId, typeId) {
+	try {
+		const rows = await esi(
+			"/markets/" + regionId + "/history/?type_id=" + typeId,
+		);
+		return compactHistory(rows || [])
+			.slice(-30)
+			.map((x) => [x.date, x.average, x.volume]);
+	} catch {
+		return [];
+	}
 }
 function drawSpark(cv, hist) {
 	if (!cv || !hist?.length) {
@@ -4556,8 +4703,27 @@ async function restoreSession() {
 	}
 }
 
-document.addEventListener("visibilitychange", () => {
+/* Delay wake (the end of an order's 5-minute operation delay): if an
+   ESI clock is due by then, refresh for real first. Rebuilding from
+   the loaded data alone kept the old price on screen when the market
+   book was already due for a new load. */
+function wakeDueRefreshes() {
+	if (refreshInFlight || state.analyzing) return false;
+	const now = Date.now();
+	for (const t of dueAtByGroup.values()) if (now >= t) {
+		autoRefreshTick();
+		return true;
+	}
+	return false;
+}
+/* The tab came back (or the window got focus again after the game):
+   refresh what is due now, flip a finished operation delay, and
+   otherwise re-arm the timer. Before, a finished delay ended the
+   handler early, so data that had become due while the tab was
+   hidden waited for a later timer tick. */
+function onTabShown() {
 	if (document.hidden || !autoRefreshWanted) return;
+	if (wakeDueRefreshes()) return;
 	if (
 		delayWakeAt &&
 		Date.now() >= delayWakeAt &&
@@ -4570,15 +4736,10 @@ document.addEventListener("visibilitychange", () => {
 		applyFilters();
 		return;
 	}
-	if (
-		nextRefreshAt &&
-		Date.now() >= nextRefreshAt &&
-		!refreshInFlight &&
-		!state.analyzing
-	)
-		autoRefreshTick();
-	else scheduleAutoRefresh();
-});
+	scheduleAutoRefresh();
+}
+document.addEventListener("visibilitychange", onTabShown);
+document.addEventListener("focus", onTabShown);
 
 document.addEventListener("DOMContentLoaded", () => {
 	buildHead();
