@@ -99,14 +99,55 @@ const el = (tag, cls, text) => {
 	if (text != null) e.textContent = text;
 	return e;
 };
+/* Built-in number formatting (Intl.NumberFormat). Create each formatter
+   once and reuse it: making a new one on every call is slow. Numbers on
+   screen use the browser's own language and format (no locale given),
+   so a German user sees 1.234.568 and a US user sees 1,234,568.
+   Percent formatters are cached per digit count, as fmtPct is called
+   with 0, 1 and 2. */
+const nfInt = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
+/* Prices on screen keep two decimal places in the browser's format.
+   Use one formatter for the before and after price in an action, so
+   both sides read the same (1.234,50 \u2192 1.234,60 for a German user). */
+const nfPrice = new Intl.NumberFormat(undefined, {
+	minimumFractionDigits: 2,
+	maximumFractionDigits: 2,
+});
+const plainFormatters = new Map();
+function plainFormatter(d) {
+	let f = plainFormatters.get(d);
+	if (!f) {
+		f = new Intl.NumberFormat("en-US", {
+			minimumFractionDigits: d,
+			maximumFractionDigits: d,
+			useGrouping: false, // no comma: for copy/paste and CSV (1234.50)
+		});
+		plainFormatters.set(d, f);
+	}
+	return f;
+}
+const fmtPlain = (n, d = 0) => plainFormatter(d).format(n);
+const pctFormatters = new Map();
+function pctFormatter(d) {
+	let f = pctFormatters.get(d);
+	if (!f) {
+		f = new Intl.NumberFormat(undefined, {
+			style: "percent",
+			minimumFractionDigits: d,
+			maximumFractionDigits: d,
+		});
+		pctFormatters.set(d, f);
+	}
+	return f;
+}
 const fmtIsk = (n) =>
-	n == null || !isFinite(n)
-		? "—"
-		: Math.round(n).toLocaleString("en-US") + " ISK";
+	n == null || !isFinite(n) ? "—" : nfInt.format(Math.round(n)) + " ISK";
+const fmtPrice = (n) =>
+	n == null || !isFinite(n) ? "—" : nfPrice.format(n);
 const fmtNum = (n) =>
-	n == null || !isFinite(n) ? "—" : Math.round(n).toLocaleString("en-US");
+	n == null || !isFinite(n) ? "—" : nfInt.format(Math.round(n));
 const fmtPct = (n, d = 1) =>
-	n == null || !isFinite(n) ? "—" : (n * 100).toFixed(d) + "%";
+	n == null || !isFinite(n) ? "—" : pctFormatter(d).format(n);
 const esc = (s) =>
 	String(s ?? "").replace(
 		/[&<>"']/g,
@@ -145,10 +186,17 @@ let netFlights = 0,
 	progPct = null,
 	retryHolds = 0,
 	progSeq = 0;
-function renderProgressBar() {
+function renderProgressBar(force = false) {
 	const b = $("progressBar");
 	if (!b) return;
 	const busy = netFlights > 0 || retryHolds > 0;
+	// While a determinate progress shows (progPct != null), progress()
+	// owns the bar: netStart/netEnd must not touch the DOM per request.
+	// Before, each history request rewrote hidden/value/max twice
+	// (start + end), forcing a style pass per request and freezing
+	// the page during the load. Counters still track; the determinate
+	// bar updates on each progress batch instead.
+	if (progPct != null && !force) return;
 	b.hidden = progPct == null && !busy;
 	// No value attribute while busy: the browser draws an indeterminate bar.
 	// Keep the exact fraction (max 1, no rounding to whole percents): history
@@ -162,7 +210,7 @@ function progress(pct, label) {
 	progSeq++; // invalidates any delayed clear scheduled by an earlier run
 	progPct = pct == null ? null : Math.min(1, Math.max(0, pct));
 	if (label) $("progressText").textContent = label;
-	renderProgressBar();
+	renderProgressBar(true);
 }
 function netStart(label) {
 	netFlights++;
@@ -185,6 +233,9 @@ async function trackedFetch(url, opts, label) {
 	}
 }
 function esiLabel(path) {
+	// Hottest path first: history is called thousands of times per load.
+	// Before, it fell through ~15 includes() checks on every call.
+	if (path.includes("/history/")) return "Loading market history…";
 	if (path.includes("/wallet/transactions"))
 		return "Loading your wallet transactions…";
 	if (path.includes("/orders/history")) return "Loading your order history…";
@@ -201,8 +252,6 @@ function esiLabel(path) {
 	if (path.includes("/corporations/")) return "Loading corporation details…";
 	if (path.includes("/universe/names")) return "Resolving item names…";
 	if (path.includes("/universe/structures/")) return "Loading your structure…";
-	if (path.includes("/markets/") && path.includes("/history/"))
-		return "Loading market history…";
 	if (path.includes("/markets/") && path.includes("/orders/"))
 		return "Loading region orders…";
 	if (path.includes("/ui/openwindow/")) return "Opening the item in your game…";
@@ -473,17 +522,38 @@ async function parseBody(r, paginateAll, path, headers, fullUrl) {
 	noteRateHeaders(r);
 	noteExpires(r, fullUrl ? kindOfPath(path) : "other");
 	const data = await r.json();
-	if (fullUrl && !paginateAll)
-		esiCache.set(fullUrl, {
-			etag: r.headers.get("ETag"),
-			expiresAt: expiresOf(r),
-			data,
-		});
-	if (!paginateAll) return data;
+	if (!paginateAll) {
+		if (fullUrl)
+			esiCache.set(fullUrl, {
+				etag: r.headers.get("ETag"),
+				expiresAt: expiresOf(r),
+				data,
+			});
+		return data;
+	}
 	const pages = parseInt(r.headers.get("X-Pages") || "1", 10);
-	if (pages <= 1) return data;
+	if (pages <= 1) {
+		// One page is the whole list. Keep it in cache like any other
+		// result: before, a one-page list was never cached, so every
+		// refresh brought it down fresh from EVE instead of answering
+		// from memory while EVE's own cache time still ran.
+		if (fullUrl)
+			esiCache.set(fullUrl, {
+				etag: r.headers.get("ETag"),
+				expiresAt: expiresOf(r),
+				data,
+			});
+		return data;
+	}
 	const out = [...data];
-	for (let p = 2; p <= pages; p++) {
+	const pageNums = [];
+	for (let p = 2; p <= pages; p++) pageNums.push(p);
+	// Extra pages load together (capped), not one after the other. The
+	// cap stays low when EVE says to slow down or tokens run low, so a
+	// big asset list cannot burst into a rate limit.
+	const conc = refreshConcurrency(4);
+	let done = 1;
+	const chunks = await mapOrdered(pageNums, conc, async (p) => {
 		const sep = path.includes("?") ? "&" : "?";
 		const pageData = await withRetry(
 			async () => {
@@ -499,8 +569,10 @@ async function parseBody(r, paginateAll, path, headers, fullUrl) {
 			},
 			{ tries: 3, label: "Loading page " + p + " of your data" },
 		);
-		out.push(...pageData);
-	}
+		setStatus(`Loading page ${++done} of ${pages} of your data…`);
+		return pageData;
+	});
+	for (const chunk of chunks) out.push(...chunk);
 	// cache the full list under the page-1 URL so a later 304 returns every page, not just page 1
 	if (fullUrl)
 		esiCache.set(fullUrl, {
@@ -554,14 +626,27 @@ function expiresOf(r) {
 	return 0;
 }
 function noteExpires(r, kind) {
+	// Skip the work when this group already has an earlier clock: every
+	// history response used to parse its Expires header and re-walk the
+	// groups for the pill text. The earliest expiry wins, so a later
+	// one changes nothing.
+	if (kind && kind !== "other") {
+		const cur = dueAtByGroup.get(kind);
+		if (cur != null) {
+			const t = expiresOf(r);
+			if (t > 0 && t >= cur) return;
+		}
+	}
 	noteExpiryAt(expiresOf(r), kind);
 }
 function noteExpiryAt(t, kind) {
 	if (t > 0 && kind && kind !== "other") {
 		const cur = dueAtByGroup.get(kind);
-		if (cur == null || t < cur) dueAtByGroup.set(kind, t);
-		updateRefreshPill();
-		scheduleAutoRefresh();
+		if (cur == null || t < cur) {
+			dueAtByGroup.set(kind, t);
+			updateRefreshPill();
+			scheduleAutoRefresh();
+		}
 		return;
 	}
 	updateRefreshPill();
@@ -626,8 +711,12 @@ async function refreshGroup(group) {
 	}
 	if (group === "corp") {
 		if (!state.corpId) return;
-		await loadCorporationWallets(state.corpId);
-		await loadCorporationAssets(state.corpId);
+		// Wallet and assets show different data, so they load together
+		// instead of one after the other.
+		await Promise.all([
+			loadCorporationWallets(state.corpId),
+			loadCorporationAssets(state.corpId),
+		]);
 		// Resolve names for any new corp types/locations so the rebuilt rows
 		// and the detail dialog never show a bare id for a delivery item.
 		if (state.corpAssets && state.corpAssets.length)
@@ -671,16 +760,13 @@ async function refreshHistories() {
 		]),
 	];
 	if (!candIds.length) return;
-	const hist = await fetchHistory(state.regionId, candIds, (done, total) =>
-		progress(
-			total ? done / total : 1,
-			"Market history: " + done + "/" + total + "…",
-		),
-	);
-	for (const [tid, h] of hist) state.histMap.set(tid, h);
+	// Table from the store at once; the rest loads in the background.
+	seedHistoryFromStore(state.regionId, candIds);
 	state.rows = buildRows(state.byType, state.histMap);
 	renderTable();
 	$("exportBtn").disabled = !state.rows.length;
+	const seq = ++histBgSeq;
+	fetchMissingHistoryInBackground(state.regionId, candIds, seq);
 }
 async function autoRefreshTick() {
 	if (!autoRefreshWanted) return;
@@ -783,12 +869,12 @@ async function withRetry(
 					")…",
 			);
 			retryHolds++;
-			renderProgressBar(); // keep the bar up during the wait, when no request is in flight
+			renderProgressBar(true); // keep the bar up during the wait, when no request is in flight
 			try {
 				await sleep(waitMs);
 			} finally {
 				retryHolds--;
-				renderProgressBar();
+				renderProgressBar(true);
 			}
 		}
 	}
@@ -804,9 +890,10 @@ let esiErrorRemain = 100,
    over the window (2 per 2xx, 1 per 3xx), so a stored value expires with its
    window. Buckets are per group, so the effective remaining is the lowest
    bucket we have seen recently: conservative, but safe for every route.
-   A burst is only allowed when no data is on screen yet (first load) and the
-   remaining tokens cover the burst plus a reserve. Refreshes run one request
-   at a time; they never burst. */
+   A small set of requests may run at the same time, first load or
+   refresh, as long as the remaining tokens cover the burst plus a
+   reserve; EVE's slow-down signals cut it back to one. See
+   refreshConcurrency() below. */
 const rateBuckets = new Map(); // group -> { remaining, at, windowMs }
 const BURST_RESERVE_TOKENS = 10;
 function rateWindowMs(r) {
@@ -863,29 +950,26 @@ function rateRemainingNow() {
 	}
 	return worst;
 }
-/* Has this data set loaded before? Each burst site tracks its own set, so
-   the first connect can still burst character data, then market data.
-   Once a set is loaded, later runs are refreshes and never burst. */
-let charDataLoaded = false,
-	marketDataLoaded = false;
-function hasLoadedData(kind) {
-	return kind === "market" ? marketDataLoaded : charDataLoaded;
-}
 function lowOnTokens() {
 	const rem = rateRemainingNow();
 	return rem != null && rem <= BURST_RESERVE_TOKENS;
 }
-/* Concurrency for a burst of requests: the full burst only on a first load
-   with tokens to spare; 1 (sequential) otherwise. A 2xx costs 2 tokens, so
-   the burst needs 2 * conc tokens on top of the reserve. Unknown remaining
-   (no header seen yet) allows the first-load burst. */
-function burstConcurrency(maxConc, kind) {
-	if (hasLoadedData(kind)) return 1;
+/* How many requests may run at the same time. Refreshes used to run
+   one at a time, so each wait added up: one request after the other,
+   page after page. Now a refresh uses a small set number, cut to 1
+   only when EVE asks to slow down, when the error budget runs low,
+   or when too few tokens remain for the burst. That check happened
+   for the first load only before; now it happens every time, so a
+   refresh still stays safe but does not wait in a queue. */
+function refreshConcurrency(maxConc) {
 	if (Date.now() < esiLimitedUntil) return 1;
 	if (esiErrorRemain <= 20 && Date.now() < esiErrorResetAt) return 1;
 	const rem = rateRemainingNow();
 	if (rem != null && rem < BURST_RESERVE_TOKENS + maxConc * 2) return 1;
 	return maxConc;
+}
+function burstConcurrency(maxConc) {
+	return refreshConcurrency(maxConc);
 }
 
 /* ---------- SSO token exchange ---------- */
@@ -1069,23 +1153,40 @@ async function loadCorporationAssets(corpId) {
 		return null;
 	}
 }
-/* All units of a type that count for the sell steps: your items plus
-   corp items at this hub. Delivery units are counted apart only so
-   the table can say where they are; the sell steps include them. */
-function heldQtyAtHub(tid) {
-	let mine = 0,
-		corpHangar = 0,
-		corpDeliveries = 0;
-	for (const a of state.assets || [])
-		if (a.type_id === tid && a.location_id === state.hubId)
-			mine += a.quantity || 0;
-	for (const a of state.corpAssets || []) {
-		if (a.type_id !== tid || a.location_id !== state.hubId) continue;
-		if (a.location_flag === "CorpDeliveries")
-			corpDeliveries += a.quantity || 0;
-		else corpHangar += a.quantity || 0;
+/* The same counts for every type at this hub, built in one pass.
+   buildRows asked heldQtyAtHub per candidate type: with thousands of
+   assets and thousands of candidates that is assets x candidates
+   comparisons per rebuild, and rebuilds ran between every history
+   batch. Counts match heldQtyAtHub exactly. */
+let heldIndexCache = null; // { hubId, assets, corpAssets, map }
+function heldQtyIndexAtHub() {
+	const assets = state.assets || [],
+		corpAssets = state.corpAssets || [];
+	if (
+		heldIndexCache &&
+		heldIndexCache.hubId === state.hubId &&
+		heldIndexCache.assets === assets &&
+		heldIndexCache.corpAssets === corpAssets
+	)
+		return heldIndexCache.map;
+	const map = new Map();
+	const add = (tid, mine, corpHangar, corpDeliveries) => {
+		const cur = map.get(tid);
+		if (cur) {
+			cur.mine += mine;
+			cur.corpHangar += corpHangar;
+			cur.corpDeliveries += corpDeliveries;
+		} else map.set(tid, { mine, corpHangar, corpDeliveries });
+	};
+	for (const a of assets)
+		if (a.location_id === state.hubId) add(a.type_id, a.quantity || 0, 0, 0);
+	for (const a of corpAssets) {
+		if (a.location_id !== state.hubId) continue;
+		if (a.location_flag === "CorpDeliveries") add(a.type_id, 0, 0, a.quantity || 0);
+		else add(a.type_id, 0, a.quantity || 0, 0);
 	}
-	return { mine, corpHangar, corpDeliveries };
+	heldIndexCache = { hubId: state.hubId, assets, corpAssets, map };
+	return map;
 }
 /* Types with stock at this hub (your items, corp hangar, or corp
    deliveries): history is fetched for them too, so the sell guard can
@@ -1247,7 +1348,8 @@ async function loadCharacterData() {
 		() => esi(`/characters/${id}/wallet/transactions/`, { auth: true }),
 		() => esi(`/characters/${id}/location/`, { auth: true }),
 	];
-	// Burst all 9 only on first connect; a refresh fetches them one at a time.
+	// Your data loads together (capped by refreshConcurrency). Before,
+	// a refresh fetched the nine lists one after the other.
 	const [char, skillsRes, wallet, open, hist, assets, standings, txns, locRes] =
 		await settleThunks(thunks, burstConcurrency(thunks.length, "char"));
 	const failed = [];
@@ -1261,8 +1363,12 @@ async function loadCharacterData() {
 	const charInfo = grab(char, "character", {});
 	state.charName = charInfo.name || state.charName;
 	state.corpId = charInfo.corporation_id || 0;
-	await loadCorporationWallets(state.corpId);
-	await loadCorporationAssets(state.corpId);
+	// Wallet and assets show different data, so they load together
+	// instead of one after the other.
+	await Promise.all([
+		loadCorporationWallets(state.corpId),
+		loadCorporationAssets(state.corpId),
+	]);
 	const sk = grab(skillsRes, "skills", { skills: [] });
 	state.skills = {};
 	for (const s of sk.skills || []) state.skills[s.skill_id] = s;
@@ -1320,7 +1426,6 @@ async function loadCharacterData() {
 		}
 	}
 	state.hasAuth = true;
-	charDataLoaded = true; // a refresh from now on never bursts character requests
 	updateSessionUI();
 	if (failed.length)
 		toast(
@@ -1418,8 +1523,6 @@ function forgetSession() {
 	nextRefreshAt = 0;
 	esiCache.clear();
 	rateBuckets.clear();
-	charDataLoaded = false;
-	marketDataLoaded = false;
 	const pill = $("autoRefreshPill");
 	if (pill) pill.textContent = "auto-refresh: —";
 	renderListInfo(0);
@@ -1442,6 +1545,9 @@ function forgetSession() {
 	state.hubOwnerCorp = null;
 	state.byType = null;
 	state.histMap.clear();
+	state.histCache.clear();
+	// Market history stays: it is public game data, not character data.
+	// A new token reuses the same saved history.
 	state.marketKey = "";
 	state.rows = [];
 	state.hubId = 0;
@@ -1554,8 +1660,9 @@ async function fetchRegionOrders(regionId, onProgress, forceFresh = false) {
 	});
 	const total = parseInt(r1.headers.get("X-Pages") || "1", 10);
 	const all = [...firstRes.data];
-	// Pages burst 3 at a time only on a first load; a refresh pages sequentially.
-	const conc = burstConcurrency(3, "market");
+	// Extra pages load together, capped. A refresh no longer waits
+	// for one page to finish before it asks for the next.
+	const conc = burstConcurrency(4, "market");
 	const pageNums = [];
 	for (let p = 2; p <= total; p++) pageNums.push(p);
 	let paged = 1;
@@ -1578,26 +1685,33 @@ function medianOf(arr) {
    span a year and inflate volume/day (e.g. 1 trade in December counted as
    ~100/day when it is only 7 entries spread over 11 months). */
 function histStats(h) {
+	// One pass over the rows. Before, each row was filtered twice and
+	// its date parsed twice (30-day window, then 90-day window), and
+	// statsEntry asked for these numbers again for the same rows.
 	const DAY = 86400000,
-		now = Date.now();
-	const rows = (h || []).filter(
-		(d) => d && d.average > 0 && !isNaN(Date.parse(d.date)),
-	);
-	const inWin = (days) =>
-		rows.filter((d) => now - Date.parse(d.date + "T00:00:00Z") <= days * DAY);
-	const last30 = inWin(30);
-	const vol30 = last30.reduce((a, d) => a + (d.volume || 0), 0);
-	const vw30 =
-		vol30 > 0
-			? last30.reduce((a, d) => a + d.average * (d.volume || 0), 0) / vol30
-			: null;
-	const last90 = inWin(90);
-	const refMedian = medianOf(
-		(last90.length ? last90 : rows).map((d) => d.average),
-	);
+		now = Date.now(),
+		cut30 = now - 30 * DAY,
+		cut90 = now - 90 * DAY;
+	let vol30 = 0,
+		wsum30 = 0;
+	const last90Avgs = [],
+		allAvgs = [];
+	for (const d of h || []) {
+		if (!d || !(d.average > 0)) continue;
+		const when = Date.parse(d.date + "T00:00:00Z");
+		if (!(when >= cut90)) continue; // older than 90 days: not in either window (NaN date lands here too)
+		allAvgs.push(d.average);
+		if (when >= cut90) last90Avgs.push(d.average);
+		if (when >= cut30) {
+			const v = d.volume || 0;
+			vol30 += v;
+			wsum30 += d.average * v;
+		}
+	}
+	const refMedian = medianOf(last90Avgs.length ? last90Avgs : allAvgs);
 	return {
 		volDay: vol30 / 30,
-		avgDay: vw30 != null ? vw30 : refMedian,
+		avgDay: vol30 > 0 ? wsum30 / vol30 : refMedian,
 		refMedian,
 	};
 }
@@ -1638,7 +1752,6 @@ function renderListInfo(count) {
 }
 function prefilterCandidates(byType) {
 	const fees = feesFor(state.hubIsUpwell);
-	const qX = ($("fSearch")?.value || "").toLowerCase();
 	const myHubTypes = new Set(
 		state.openOrders
 			.filter((o) => o.location_id === state.hubId)
@@ -1647,8 +1760,6 @@ function prefilterCandidates(byType) {
 	const heldHubTypes = heldTypeIdsAtHub();
 	const cand = [];
 	for (const [tid, book] of byType) {
-		const name = state.names.get(tid) || "Type " + tid;
-		if (qX && !name.toLowerCase().includes(qX) && String(tid) !== qX) continue;
 		const bestBuy = bestOf(book.buys, true),
 			bestSell = bestOf(book.sells, false);
 		if (bestBuy == null || bestSell == null) continue;
@@ -1686,22 +1797,250 @@ function nextHistoryExpiry() {
 	if (d.getTime() <= Date.now()) d.setUTCDate(d.getUTCDate() + 1);
 	return d.getTime();
 }
-async function fetchHistory(regionId, typeIds, onProgress) {
-	const CONC = burstConcurrency(4, "market"); // burst only before market data first loads; refreshes go one by one
-	const out = new Map(),
-		todo = [];
+/* Market history in the browser store, so a page refresh does not fetch
+   and parse it all again. The store keeps only the numbers the table
+   needs (volDay, avgDay, refMedian, trend) plus the last 30 daily
+   averages and volumes for the detail chart. It does not keep the full
+   ESI rows. With 14,367 candidates, the full rows overflow the store
+   and the prune pass then re-reads them all on every save.
+   ESI rebuilds market history once a day
+   at 11:05 UTC, so an entry is valid only until the next 11:05 UTC
+   (the ESI Expires header, when present, sets that time). After
+   that time the entry is stale: fetchHistory drops it and fetches
+   fresh data, and expired entries are removed on the next save.
+   Nothing here carries a token, and forgetting the token does not
+   clear it: history is public market data for the game, not for a
+   character. */
+const HIST_LS_KEY = "sta.history." + COMPAT + ".v1";
+// One region per store: a refresh loses every other region's history.
+// The key carries the region, so items in regions you visit stay cached.
+const histKey = (regionId) => HIST_LS_KEY + "." + regionId;
+const HIST_STORE_MAX = 4200000; // about 4 MB of text; the browser stops near 5 MB
+let histStore = null; // { tid: { u: until, d: data } } for histRegionId; one region at a time
+let histRegionId = 0;
+let histStoreDirty = false;
+function compactHistory(h) {
+	if (!Array.isArray(h)) return [];
+	const out = [];
+	for (const x of h) {
+		if (x && x.date && isFinite(x.average))
+			out.push({ date: x.date, average: x.average, volume: x.volume || 0 });
+	}
+	return out;
+}
+/* One small entry per item: the computed numbers plus the last 30 days
+   for the chart. Old saved format {d:[...]} is read by histFromStore. */
+function statsEntry(h) {
+	// One pass for the numbers and the last 30 days. Before, this ran
+	// histStats (two passes, each row's date parsed twice), trendOf and
+	// compactHistory over the same rows, and buildRows then ran all
+	// three again on the full rows storeHistoryEntry handed back.
+	const DAY = 86400000,
+		now = Date.now(),
+		cut30 = now - 30 * DAY,
+		cut90 = now - 90 * DAY;
+	const rows = Array.isArray(h) ? h : [];
+	let vol30 = 0,
+		wsum30 = 0;
+	const last90Avgs = [],
+		allAvgs = [];
+	for (const d of rows) {
+		if (!d || !(d.average > 0)) continue;
+		const when = Date.parse(d.date + "T00:00:00Z");
+		if (!(when >= cut90)) continue;
+		allAvgs.push(d.average);
+		last90Avgs.push(d.average);
+		if (when >= cut30) {
+			const v = d.volume || 0;
+			vol30 += v;
+			wsum30 += d.average * v;
+		}
+	}
+	const refMedian = medianOf(last90Avgs.length ? last90Avgs : allAvgs);
+	const last14 = rows.slice(-14);
+	let trend = 0;
+	if (rows.length >= 14) {
+		const a = last14.slice(0, 7).reduce((s, d) => s + (d.average || 0), 0) / 7;
+		const b = last14.slice(7).reduce((s, d) => s + (d.average || 0), 0) / 7;
+		if (a) {
+			const chg = (b - a) / a;
+			trend = chg > 0.02 ? 1 : chg < -0.02 ? -1 : 0;
+		}
+	}
+	const spark = [];
+	for (let i = Math.max(0, rows.length - 30); i < rows.length; i++) {
+		const x = rows[i];
+		if (x && x.date && isFinite(x.average))
+			spark.push([x.date, x.average, x.volume || 0]);
+	}
+	return {
+		volDay: vol30 / 30,
+		avgDay: vol30 > 0 ? wsum30 / vol30 : refMedian,
+		refMedian,
+		trend,
+		spark,
+	};
+}
+function histFromStore(e) {
+	if (!e) return null;
+	if (Array.isArray(e.d)) {
+		const hs = histStats(e.d);
+		return {
+			u: e.u,
+			volDay: hs.volDay,
+			avgDay: hs.avgDay,
+			refMedian: hs.refMedian,
+			trend: trendOf(e.d),
+			spark: e.d.slice(-30).map((x) => [x.date, x.average, x.volume || 0]),
+		};
+	}
+	if (isFinite(e.volDay)) return e; // stats entry as saved, expiry (.u) included
+	return null;
+}
+function loadHistStore(regionId) {
+	if (histStore && histRegionId === regionId) return histStore;
+	// Save the region you leave before you lose it from memory.
+	if (histStore && histRegionId && histStoreDirty) saveHistStore();
+	histStore = {};
+	histRegionId = regionId;
+	histStoreDirty = false;
+	try {
+		const raw = localStorage.getItem(histKey(regionId));
+		if (raw) {
+			const parsed = JSON.parse(raw);
+			if (parsed && typeof parsed === "object") histStore = parsed;
+		}
+	} catch {
+		/* blocked or bad data: start empty */
+	}
+	return histStore;
+}
+function pruneHistStore(store, now) {
+	let total = 0;
+	const entries = [];
+	const sizes = {}; // tid -> bytes, so the size loop runs once per save
+	for (const tid of Object.keys(store)) {
+		const e = store[tid];
+		if (!e || !(e.u > now)) {
+			delete store[tid];
+			continue;
+		}
+		const size = histEntryBytes(e);
+		total += size;
+		sizes[tid] = size;
+		entries.push({ tid, u: e.u });
+	}
+	entries.sort((a, b) => a.u - b.u); // drop the entries that go stale first
+	for (const e of entries) {
+		if (total <= HIST_STORE_MAX) break;
+		delete store[e.tid];
+		total -= sizes[e.tid] || 0;
+	}
+}
+function histEntryBytes(e) {
+	if (e && e.s) return e.s.length;
+	return JSON.stringify(e).length;
+}
+function saveHistStore(regionId, prune = true) {
+	const rid = regionId || histRegionId;
+	if (!histStore || !rid) return;
+	const store = rid === histRegionId ? histStore : loadHistStore(rid);
+	try {
+		// Prune walks the whole store and stringifies each entry once.
+		// Mid-load batch saves (every 500 items) skip it: they write a
+		// superset, and the final save of the load prunes once. Before,
+		// every save pruned, and this function also re-stringified the
+		// whole store after deleting each single entry while it was
+		// over the size cap: a freeze at large candidate counts.
+		if (prune) pruneHistStore(store, Date.now());
+		const text = JSON.stringify(store);
+		if (text.length <= HIST_STORE_MAX) {
+			localStorage.setItem(histKey(rid), text);
+			if (rid === histRegionId) histStoreDirty = false;
+			return;
+		}
+		// Over the cap after prune (prune already sizes entries; this
+		// is only the store overhead). Delete by tracked size without
+		// re-stringifying: drop soonest-expiring until the saved size
+		// estimate fits, then write once.
+		const order = Object.keys(store).sort((x, y) => store[x].u - store[y].u);
+		let estimate = text.length;
+		for (const tid of order) {
+			if (estimate <= HIST_STORE_MAX) break;
+			estimate -= histEntryBytes(store[tid]) + tid.length + 3;
+			delete store[tid];
+		}
+		localStorage.setItem(histKey(rid), JSON.stringify(store));
+		if (rid === histRegionId) histStoreDirty = false;
+	} catch {
+		/* storage blocked or full: keep the in-memory cache only */
+	}
+}
+function storeHistoryEntry(regionId, tid, until, data) {
+	const store = loadHistStore(regionId);
+	const st = statsEntry(data);
+	store[tid] = { u: until, ...st };
+	histStoreDirty = true;
+	// The stats entry itself: { volDay, avgDay, refMedian, trend, spark }.
+	// buildRows reads it directly instead of recomputing the numbers
+	// from the full rows. Before, this returned compactHistory(data),
+	// so every fresh item paid for the stats twice.
+	return st;
+}
+function loadStoredHistory(regionId) {
+	const out = new Map();
+	const byTid = loadHistStore(regionId);
 	const now = Date.now();
+	for (const tid of Object.keys(byTid)) {
+		const e = byTid[tid];
+		// One histFromStore call. Before, the check called it, then the
+		// caller called it again per item (old {d:[...]} entries were
+		// re-summed twice on every load).
+		if (e && e.u > now) {
+			const st = histFromStore(e);
+			if (st) out.set(Number(tid), st);
+		}
+	}
+	return out;
+}
+async function fetchHistory(regionId, typeIds, onProgress) {
+	// 12 history requests at a time. Before, 4 at a time capped the
+	// load at roughly 1,000 items a second while each request took a
+	// quarter of a second. The rate-limit guards below still stop the
+	// queue at once when EVE says to slow down or tokens run low, and
+	// a 420/429 drops every worker to the slow path. More in flight
+	// only asks EVE for the same IDs sooner; it does not add calls.
+	const CONC = burstConcurrency(12, "market");
+	const out = new Map(),
+		todo = [],
+		todoSeen = new Set();
+	const now = Date.now();
+	const stored = loadStoredHistory(regionId);
 	for (const tid of typeIds) {
 		const c = state.histCache.get(tid);
 		const fromMap = state.histMap.get(tid);
 		if (c && c.regionId === regionId && now < c.until) out.set(tid, c.data);
-		else if (fromMap && fromMap.length && !(c && c.regionId === regionId))
+		else if (stored.has(tid)) {
+			const st = stored.get(tid); // stats entry, with its expiry in .u
+			state.histCache.set(tid, {
+				regionId,
+				until: st.u,
+				data: st,
+			});
+			out.set(tid, st);
+		} else if (fromMap && (fromMap.length || isFinite(fromMap.volDay)) && !(c && c.regionId === regionId))
 			out.set(tid, fromMap); // no expiry record: keep this session's data. An expired record falls through and refetches
-		else if (!todo.includes(tid)) todo.push(tid);
+		else if (!todoSeen.has(tid)) {
+			todoSeen.add(tid);
+			todo.push(tid);
+		}
 	}
 	let done = 0,
-		limited = false;
+		limited = false,
+		lastProgressAt = 0,
+		sinceSave = 0;
 	const total = todo.length;
+	if (total) onProgress && onProgress(0, total);
 	const queue = todo; // every candidate, best first; the rate-limit guard below stops the fetch if ESI says slow down
 	await mapLimit(queue, CONC, async (tid) => {
 		if (limited) return;
@@ -1717,12 +2056,14 @@ async function fetchHistory(regionId, typeIds, onProgress) {
 			try {
 				const hp = "/markets/" + regionId + "/history/?type_id=" + tid;
 				const h = await esi(hp);
+				const until = esiCacheExpiryFor(hp) || nextHistoryExpiry();
+				const d = storeHistoryEntry(regionId, tid, until, h);
 				state.histCache.set(tid, {
 					regionId,
-					until: esiCacheExpiryFor(hp) || nextHistoryExpiry(),
-					data: h,
+					until,
+					data: d,
 				});
-				out.set(tid, h);
+				out.set(tid, d);
 				break;
 			} catch (e) {
 				if (e.status === 420) {
@@ -1731,9 +2072,11 @@ async function fetchHistory(regionId, typeIds, onProgress) {
 				}
 				if (e.status === 404) {
 					out.set(tid, []);
+					const until = nextHistoryExpiry();
+					storeHistoryEntry(regionId, tid, until, []);
 					state.histCache.set(tid, {
 						regionId,
-						until: nextHistoryExpiry(),
+						until,
 						data: [],
 					});
 					break;
@@ -1746,14 +2089,75 @@ async function fetchHistory(regionId, typeIds, onProgress) {
 			}
 		}
 		done++;
-		if (onProgress) onProgress(Math.min(done, total), total);
+		// Progress text at most every 200 ms or 250 items: writing it
+		// per item was a layout pass per item at high candidate counts.
+		if (onProgress && (done === total || done % 250 === 0 || Date.now() - lastProgressAt >= 200)) {
+			lastProgressAt = Date.now();
+			onProgress(Math.min(done, total), total);
+		}
+		// Save the browser store in batches of 500, not after every item:
+		// one save re-reads and rewrites the whole ~4 MB store.
+		if (++sinceSave >= 500) {
+			sinceSave = 0;
+			saveHistStore(regionId, false);
+		}
 	});
 	if (limited)
 		toast(
 			"ESI rate limit near (X-Ratelimit-Remaining / error limit / HTTP 420) — stopped history fetches for this run. Wait for tokens to refill and re-run; cached history will be reused.",
 			10000,
 		);
+	if (todo.length && (done || !limited)) saveHistStore(regionId);
 	return out;
+}
+/* History from the browser store, synchronous: no wait. It sets
+   histMap for every valid entry and returns how many items it filled
+   and how many still need a fetch. Callers render the table from
+   this first, then fetch the rest in the background. */
+function seedHistoryFromStore(regionId, typeIds) {
+	const stored = loadStoredHistory(regionId);
+	let filled = 0;
+	for (const tid of typeIds) {
+		if (state.histMap.has(tid)) {
+			filled++;
+			continue;
+		}
+		const st = stored.get(tid); // stats entry, with its expiry in .u
+		if (st) {
+			state.histCache.set(tid, { regionId, until: st.u, data: st });
+			state.histMap.set(tid, st);
+			filled++;
+		}
+	}
+	return { filled, missing: typeIds.length - filled };
+}
+/* Fetch the history still missing, write it into histMap, then rebuild
+   the table. The seq token drops a slow run when a newer run starts. */
+let histBgSeq = 0;
+async function fetchMissingHistoryInBackground(regionId, typeIds, seq) {
+	const missing = typeIds.filter((tid) => !state.histMap.has(tid));
+	if (!missing.length) return;
+	// Progress only: no table rebuild while history loads. Before, each
+	// batch rebuilt every row and re-rendered the whole table, so with
+	// ~1,000 arrivals a second the page spent its core on table work
+	// instead of loading history. The caller already showed the cached
+	// rows; the one rebuild below runs once, when the load ends.
+	const hist = await fetchHistory(regionId, missing, (done, total) =>
+		progress(
+			0.72 + 0.16 * (total ? done / total : 1),
+			`Market history: ${done}/${total} cached in background…`,
+		),
+	);
+	if (seq !== histBgSeq || !state.byType) return;
+	for (const [tid, h] of hist) state.histMap.set(tid, h);
+	state.rows = buildRows(state.byType, state.histMap);
+	renderTable();
+	$("exportBtn").disabled = !state.rows.length;
+	progress(1, "Done.");
+	const doneSeq = progSeq;
+	setTimeout(() => {
+		if (progSeq === doneSeq) progress(null);
+	}, 1200);
 }
 async function analyze() {
 	if (state.analyzing) return;
@@ -1874,13 +2278,35 @@ async function analyze() {
 				candIds.length +
 				" candidate(s) (volume/day)…",
 		);
+		// Show rows from the browser store at once; fetch only the rest
+		// (fetchHistory re-checks the store, so a hit costs no request).
+		// The await keeps history off the critical path only when the
+		// store filled the table: the rest loads and the table rebuilds.
+		const seeded = seedHistoryFromStore(state.regionId, candIds);
+		const hadCachedRows = seeded.filled > 0;
+		if (hadCachedRows) {
+			state.byType = byType;
+			state.rows = buildRows(byType, state.histMap);
+			renderTable();
+			$("exportBtn").disabled = !state.rows.length;
+			progress(0.9, "Building fee-accurate actions…");
+			progress(0.97, "Rendering…");
+			progress(1, `Done: ${state.rows.length} actions at ${state.hubName || state.hubId}.`);
+			const doneSeq = progSeq;
+			setTimeout(() => {
+				if (progSeq === doneSeq) progress(null);
+			}, 1200);
+			scheduleAutoRefresh();
+			const seq = ++histBgSeq;
+			fetchMissingHistoryInBackground(state.regionId, candIds, seq);
+			return;
+		}
 		const hist = await fetchHistory(state.regionId, candIds, (done, total) =>
 			progress(
 				0.72 + 0.16 * (total ? done / total : 1),
 				"Market history: " + done + "/" + total + "…",
 			),
 		);
-		marketDataLoaded = true; // history was fetched against empty market data: this run counts as loaded, so the next one will not burst
 		for (const [tid, h] of hist) state.histMap.set(tid, h);
 		state.byType = byType;
 		progress(0.9, "Building fee-accurate actions…");
@@ -1931,11 +2357,10 @@ async function analyze() {
 		state.analyzing = false;
 	}
 }
-/* Rebuild the table from already-loaded market data, so a search
-   change shows at once with no re-download. Only history for newly
-   matching items (not fetched yet) is requested, then the table
-   rebuilds again. */
-let histFetchSeq = 0;
+/* Rebuild the table from already-loaded market data, with no
+   re-download. History still missing is fetched in the background
+   and the table rebuilds when it arrives. */
+let analyzeTimer = 0;
 async function applyFilters() {
 	if (!state.byType) {
 		scheduleAnalyze();
@@ -1946,33 +2371,14 @@ async function applyFilters() {
 	$("exportBtn").disabled = !state.rows.length;
 	if (state.hasAuth) updateSessionUI();
 	if (state.analyzing) return;
+	const seq = ++histBgSeq;
 	const wanted = new Set([
 		...prefilterCandidates(state.byType),
 		...heldTypeIds(state.byType),
 	]);
-	const missing = [...wanted].filter((tid) => !state.histMap.has(tid));
-	if (!missing.length) return;
-	const seq = ++histFetchSeq,
-		byType = state.byType;
-	const hist = await fetchHistory(state.regionId, missing, (done, total) =>
-		progress(
-			0.72 + 0.16 * (total ? done / total : 1),
-			"Market history: " + done + "/" + total + "…",
-		),
-	);
-	if (seq !== histFetchSeq || state.byType !== byType) return; // superseded by a newer change
-	progress(0.9, "Building fee-accurate actions…");
-	for (const [tid, h] of hist) state.histMap.set(tid, h);
-	state.rows = buildRows(state.byType, state.histMap);
-	renderTable();
-	$("exportBtn").disabled = !state.rows.length;
-	progress(1, "Done.");
-	const doneSeq = progSeq;
-	setTimeout(() => {
-		if (progSeq === doneSeq) progress(null);
-	}, 1200);
+	if ([...wanted].some((tid) => !state.histMap.has(tid)))
+		fetchMissingHistoryInBackground(state.regionId, [...wanted], seq);
 }
-let analyzeTimer = 0;
 function scheduleAnalyze() {
 	clearTimeout(analyzeTimer);
 	analyzeTimer = setTimeout(() => {
@@ -2032,12 +2438,23 @@ function buildRows(byType, hist) {
 	if (!state.hasAuth || state.docked !== true) return []; // no connected character docked here: no action you can perform
 	const fees = feesFor(state.hubIsUpwell);
 	const capPool = state.hasAuth ? tradingCapital() : 0;
-	const q = ($("fSearch")?.value || "").toLowerCase();
 	const myOpenTypes = new Set(state.openOrders.map((o) => o.type_id));
+	// Held quantities and your open orders grouped once, not rescanned
+	// per candidate type (before: one full scan of your assets and one
+	// of your orders per type, on every rebuild between history batches).
+	const heldIndex = state.hasAuth ? heldQtyIndexAtHub() : null;
+	const myOrdersByType = new Map();
+	if (state.hasAuth) {
+		for (const o of state.openOrders) {
+			if (o.location_id !== state.hubId) continue;
+			let g = myOrdersByType.get(o.type_id);
+			if (!g) myOrdersByType.set(o.type_id, (g = { buys: [], sells: [] }));
+			(o.is_buy_order ? g.buys : g.sells).push(o);
+		}
+	}
 	const rows = [];
 	for (const [tid, book] of byType) {
 		const name = state.names.get(tid) || "Type " + tid;
-		if (q && !name.toLowerCase().includes(q) && String(tid) !== q) continue;
 		const bestBuy = bestOf(book.buys, true);
 		const bestSell = bestOf(book.sells, false);
 		if (bestBuy == null || bestSell == null) continue;
@@ -2048,33 +2465,30 @@ function buildRows(byType, hist) {
 		const sellNet = sellAsk * (1 - fees.salesTax - fees.broker);
 		const profitUnit = sellNet - buyCost;
 		const margin = buyBid > 0 ? profitUnit / buyCost : 0;
-		const h = hist.get(tid) || [];
-		const hs = histStats(h);
+		const h = hist.get(tid);
+		// h is either raw ESI rows (fresh fetch) or a stored stats entry.
+		// Stored entries carry the numbers; raw rows compute them here.
+		let hs, trend, sparkPts;
+		if (h && isFinite(h.volDay) && h.spark) {
+			hs = h;
+			trend = h.trend || 0;
+			sparkPts = h.spark;
+		} else {
+			hs = histStats(h || []);
+			trend = trendOf(h || []);
+			sparkPts = compactHistory(h || []).slice(-30).map((x) => [x.date, x.average, x.volume]);
+		}
 		const volDay = hs.volDay;
 		const avgDay = hs.avgDay != null ? hs.avgDay : (bestBuy + bestSell) / 2;
-		const trend = trendOf(h);
 		const competition = book.buys.length + book.sells.length;
 		const capital = buyCost * Math.max(1, Math.min(volDay || 1, 50));
 		const mine = myOpenTypes.has(tid);
 		const held = state.hasAuth && state.myTypes.has(tid);
 		// --- actual-action data: your orders/stock at this hub, and the price
 		//     you must beat is the best competitor price (not your own order) ---
-		const myBuyOrders = state.hasAuth
-			? state.openOrders.filter(
-					(o) =>
-						o.type_id === tid &&
-						o.is_buy_order &&
-						o.location_id === state.hubId,
-				)
-			: [];
-		const mySellOrders = state.hasAuth
-			? state.openOrders.filter(
-					(o) =>
-						o.type_id === tid &&
-						!o.is_buy_order &&
-						o.location_id === state.hubId,
-				)
-			: [];
+		const myGroup = state.hasAuth ? myOrdersByType.get(tid) : null;
+		const myBuyOrders = myGroup ? myGroup.buys : [];
+		const mySellOrders = myGroup ? myGroup.sells : [];
 		const myBuyIds = new Set(myBuyOrders.map((o) => o.order_id));
 		const mySellIds = new Set(mySellOrders.map((o) => o.order_id));
 		const bestBuyExMe = bestOf(
@@ -2106,7 +2520,7 @@ function buildRows(byType, hist) {
 					? myLowSell
 					: Math.min(myLowSell, sellTargetExMe);
 		const heldParts = state.hasAuth
-			? heldQtyAtHub(tid)
+			? heldIndex.get(tid) || { mine: 0, corpHangar: 0, corpDeliveries: 0 }
 			: { mine: 0, corpHangar: 0, corpDeliveries: 0 };
 		// Units you can list: your items, corp hangar items, and corp
 		// delivery items here. The trader moves delivery items himself.
@@ -2146,7 +2560,7 @@ function buildRows(byType, hist) {
 				.reduce((a, o) => a + o.volume_remain, 0),
 			fees,
 			book,
-			hist: h,
+			hist: sparkPts,
 			myBuyOrders,
 			mySellOrders,
 			heldHubQty,
@@ -2163,15 +2577,14 @@ function buildRows(byType, hist) {
 			iskPerDay: profitUnit * volDay,
 			actionText: "", // filled just below, once the row exists
 		};
-		row.actionText = buildActions(row)
-			.map((a) => `${a.text}`)
-			.join(" Then: ");
+		const rowSteps = buildActions(row);
+		row.actionText = rowSteps.map((a) => `${a.text}`).join(" Then: ");
 		row.wideSpread = isExtremeSpread(buyBid, sellAsk, hs.refMedian); // flagged, not hidden
 		// No margin floor, no spread cut, no capital-per-item cut: a row is
 		// dropped only when buildActions() finds no step you can do now for
 		// it (a buy must pay after your fees and be affordable for 1 unit,
 		// a sell needs stock here, a reprice/cancel needs your own order).
-		if (!buildActions(row).length) continue; // only actions you can actually perform now
+		if (!rowSteps.length) continue; // only actions you can actually perform now
 		rows.push(row);
 	}
 	applySlotBudget(rows); // new orders only up to your free slots, sells first
@@ -2256,10 +2669,52 @@ function stepKey(a) {
 }
 /* Largest quantity (down from qty) whose fee fits the cash given. */
 function qtyWithinCash(r, kind, qty, price, cash) {
-	let q = qty;
-	while (q > 0 && actionUpfrontCost(r, { kind, qty: q, price }) > cash) q--;
-	return q;
+	// Direct answer, no step-by-step walk. The walk froze the page:
+	// fee = max(brokerMinIsk, qty*price*broker), so cost has a kink.
+	// The two lines meet where qty*price*broker = brokerMinIsk, i.e.
+	// value V* = brokerMinIsk / broker. Below V* the fee is the flat
+	// minimum; above it the fee is the percent. So the largest q with
+	// cost(q) <= cash comes from the line that applies at that q:
+	// - percent line: q <= cash / (price*(1+broker)) for a buy,
+	//   q <= cash / (price*broker) for a sell.
+	// - flat line: q <= (cash-minFee)/price for a buy,
+	//   any q with q*price <= V* for a sell (cost is just minFee).
+	// A line's answer counts only if it falls in that line's region.
+	// Take the valid one; if neither is valid, the kink point V* is
+	// the answer (cost is continuous there). One division and two
+	// checks per case, no loops, so no freeze is possible.
+	const F = r.fees;
+	if (!(qty > 0) || !(price > 0) || !(cash > 0)) return 0;
+	if (actionUpfrontCost(r, { kind, qty, price }) <= cash) return qty;
+	const minFee = F.brokerMinIsk;
+	const vStar = minFee / F.broker; // order value where the two fee lines meet
+	const qKink = Math.floor(vStar / price); // largest q in the flat region
+	let q;
+	if (kind === "sell") {
+		if (cash < minFee) return 0; // cannot pay even the flat fee
+		const qPct = Math.floor(cash / (price * F.broker));
+		if (qPct * price > vStar) q = qPct; // percent region answer
+		else q = Math.min(qKink, qty); // flat region: fee is minFee <= cash
+	} else if (kind === "buy") {
+		const qPct = Math.floor(cash / (price * (1 + F.broker)));
+		if (qPct * price > vStar) q = qPct; // percent region answer
+		else {
+			// flat region: q*price + minFee <= cash, and q within the kink
+			q = Math.min(Math.floor((cash - minFee) / price), qKink, qty);
+		}
+	} else {
+		return 0; // other kinds never size a step
+	}
+	if (!(q > 0)) return 0;
+	if (q > qty) q = qty;
+	// At most one correction (division rounding only). Never walk:
+	// the checks above are exact for integer q, so this runs at most
+	// once and cannot freeze the page.
+	if (actionUpfrontCost(r, { kind, qty: q, price }) > cash) q--;
+	else if (q < qty && actionUpfrontCost(r, { kind, qty: q + 1, price }) <= cash) q++;
+	return q > 0 ? q : 0;
 }
+
 /* Sell first, buy last: a sell (or a reprice that helps a sell order
    sell, or a cancel that frees locked escrow) brings capital back for
    future trades, so it must never lose a free slot or wallet money to
@@ -2295,7 +2750,18 @@ function sellFirstCmp(a, b, ranks) {
    detail view and copy button show the same steps. */
 function applyCapitalBudget(rows) {
 	let remaining = tradingCapital();
-	const ranks = new Map(rows.map((r) => [r, rowStepRank(r)]));
+	// Steps built once per row, before any budget field is set. Before,
+	// buildActions ran once per tier per row (5x), again for the rank,
+	// again for actionText and again for the final sweep.
+	const stepsOf = new Map(rows.map((r) => [r, buildActions(r)]));
+	const ranks = new Map(
+		rows.map((r) => [
+			r,
+			stepsOf.get(r).length
+				? Math.min(...stepsOf.get(r).map(stepPriority))
+				: 5,
+		]),
+	);
 	const ordered = [...rows].sort((a, b) => sellFirstCmp(a, b, ranks));
 	for (const r of ordered) {
 		r._buyQtyCap = null;
@@ -2314,7 +2780,7 @@ function applyCapitalBudget(rows) {
 	// is never sized on money you do not have yet.
 	for (const tier of [0, 1, 2, 3, 4]) {
 		for (const r of ordered) {
-			const rawSteps = buildActions(r).filter(
+			const rawSteps = stepsOf.get(r).filter(
 				(a) => stepPriority(a) === tier && a.kind !== "wait",
 			);
 			for (const a of rawSteps) {
@@ -2350,6 +2816,10 @@ function applyCapitalBudget(rows) {
 	}
 	for (const r of ordered) {
 		if (r._unaffordSteps && !r._unaffordSteps.size) r._unaffordSteps = null;
+		// Rebuilt fresh on purpose: the tiers above set _buyQtyCap /
+		// _sellQtyCap / _unaffordSteps, and buildActions reads those caps
+		// to size and drop steps. The list built at the top of this
+		// function (before the caps) must not be reused here.
 		r.actionText = buildActions(r)
 			.map((a) => `${a.text}`)
 			.join(" Then: ");
@@ -2376,14 +2846,19 @@ function actionNeedsSlot(r, a) {
 function applySlotBudget(rows) {
 	const free = freeOrderSlots();
 	if (free == null) return;
+	// Steps built once per row. Before, each row was built two or three
+	// times here (filter, rank, and again below), and buildActions
+	// also ran per row in applyCapitalBudget and renderTable.
+	const stepsOf = new Map(rows.map((r) => [r, buildActions(r)]));
 	const needing = rows.filter((r) =>
-		buildActions(r).some((a) => actionNeedsSlot(r, a)),
+		stepsOf.get(r).some((a) => actionNeedsSlot(r, a)),
 	);
 	const slotRank = new Map(
 		needing.map((r) => [
 			r,
 			Math.min(
-				...buildActions(r)
+				...stepsOf
+					.get(r)
 					.filter((a) => actionNeedsSlot(r, a))
 					.map(stepPriority),
 			),
@@ -2398,6 +2873,9 @@ function applySlotBudget(rows) {
 	needing.forEach((r, i) => {
 		r.slotGranted = i < free;
 	});
+	// Rebuilt fresh on purpose: slotGranted was just set, and
+	// buildActions reads it to drop new-order steps on denied rows.
+	// The steps built at the top of this function predate the grant.
 	for (const r of needing) {
 		if (r.slotGranted) continue;
 		r.actionText = buildActions(r)
@@ -2643,9 +3121,9 @@ function actionShort(a) {
 	if (a.short) return a.short;
 	if (a.kind === "wait") return fmtWait(a.waitMs, true);
 	const q = a.qty ? fmtNum(a.qty) + " × " : "";
-	const p = fmtPriceCopy(a.price);
+	const p = fmtPrice(a.price);
 	if (a.kind === "reprice-buy" || a.kind === "reprice-sell")
-		return q + fmtNum(a.from) + " → " + p;
+		return q + fmtPrice(a.from) + " → " + p;
 	return q + p;
 }
 /* ---------- table ---------- */
@@ -2825,7 +3303,7 @@ function renderTable() {
    204 with no body. Without that scope/login the price is still copied
    and the user is told to open the market in game. */
 function fmtPriceCopy(n) {
-	return (Math.round((Number(n) || 0) * 100) / 100).toFixed(2);
+	return fmtPlain(Number(n) || 0, 2);
 }
 async function copyText(txt) {
 	if (navigator.clipboard?.writeText) {
@@ -2955,7 +3433,7 @@ function copyPrices(r) {
 				`${i + 1}. ${ACTION_VERB[a.kind] || a.kind.toUpperCase()}: ${a.text}`,
 		)
 		.join("\n");
-	const txt = `${r.name} (${r.typeId}) @ ${state.hubName || state.hubId}\nDo this:\n${stepsTxt}\nEst. profit/unit after fees: ${Math.round(r.profitUnit).toLocaleString("en-US")} ISK (${fmtPct(r.margin, 1)}) · vol/day ${fmtNum(r.volDay)}`;
+	const txt = `${r.name} (${r.typeId}) @ ${state.hubName || state.hubId}\nDo this:\n${stepsTxt}\nEst. profit/unit after fees: ${fmtIsk(r.profitUnit)} (${fmtPct(r.margin, 1)}) · vol/day ${fmtNum(r.volDay)}`;
 	const done = () => toast("Copied actions for " + r.name);
 	if (navigator.clipboard?.writeText)
 		navigator.clipboard
@@ -3138,9 +3616,9 @@ function drawSpark(cv, hist) {
 	cv.height = h * dpr;
 	const c = cv.getContext("2d");
 	c.scale(dpr, dpr);
-	const pts = hist
-		.slice(-30)
-		.map((x) => ({ x: x.date, y: x.average || 0, v: x.volume || 0 }));
+	const pts = Array.isArray(hist[0])
+		? hist.map((a) => ({ x: a[0], y: a[1] || 0, v: a[2] || 0 }))
+		: hist.slice(-30).map((x) => ({ x: x.date, y: x.average || 0, v: x.volume || 0 }));
 	const ys = pts.map((p) => p.y),
 		min = Math.min(...ys),
 		max = Math.max(...ys),
@@ -3182,11 +3660,11 @@ function exportCsv() {
 			aboveAvg(r, r.buyBid) ? "" : r.buyBid,
 			r.bestSell,
 			belowAvg(r, r.sellAsk) ? "" : r.sellAsk,
-			r.profitUnit.toFixed(2),
-			(r.margin * 100).toFixed(2),
-			r.volDay.toFixed(1),
-			r.iskPerDay.toFixed(0),
-			r.capital.toFixed(0),
+			fmtPlain(r.profitUnit, 2),
+			fmtPlain(r.margin * 100, 2),
+			fmtPlain(r.volDay, 1),
+			fmtPlain(r.iskPerDay, 0),
+			fmtPlain(r.capital, 0),
 			r.competition,
 			r.trend,
 			r.held ? 1 : 0,
@@ -3271,15 +3749,6 @@ function bind() {
 	});
 	$("forgetBtn").addEventListener("click", forgetSession);
 	$("exportBtn").addEventListener("click", exportCsv);
-	const refilter = () => {
-		applyFilters();
-	};
-	["fSearch"] // search is the only manual filter; search hides rows by name, nothing else is cut
-		.forEach((id) => {
-			const n = $(id);
-			n.addEventListener("input", refilter);
-			n.addEventListener("change", refilter);
-		});
 }
 
 /* restore remembered session (refresh token only, if user opted in) */
