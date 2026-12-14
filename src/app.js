@@ -44,6 +44,26 @@ const SKILL = {
 	brokerRelations: 3446,
 	advancedBrokerRelations: 16597,
 	accounting: 16622,
+	connections: 3359,
+	// Reprocessing: ore/ice use the first two plus one ore-family skill;
+	// modules, ships and ammo ("scrap") use Scrapmetal Processing only.
+	// IDs verified against SDE types/{id}.json (group 1218).
+	reprocessing: 3385,
+	reprocessingEfficiency: 3389,
+	scrapmetal: 12196,
+	iceProcessing: 18025,
+	mercoxit: 12189,
+	simpleOre: 60377,
+	coherentOre: 60378,
+	variegatedOre: 60379,
+	complexOre: 60380,
+	ableOre: 60381,
+	erraticOre: 90040,
+	moonUbiquitous: 46152,
+	moonCommon: 46153,
+	moonUncommon: 46154,
+	moonRare: 46155,
+	moonExceptional: 46156,
 };
 
 const state = {
@@ -84,6 +104,10 @@ const state = {
 	myTypes: new Set(),
 	histCache: new Map(),
 	byType: null,
+	analyzePending: false,
+	reproc: null, // typeId -> reprocessing info for held types (loadReprocessing)
+	meltBonus: null, // skill key -> yield bonus per level, percent, from SDE (loadReprocessing); null = use fallback numbers
+	adjPrices: null, // material typeId -> CCP adjusted price (ESI /markets/prices/), for the reprocessing tax; null = not loaded
 	histMap: new Map(),
 	marketKey: "",
 	analyzing: false,
@@ -127,6 +151,13 @@ function plainFormatter(d) {
 	return f;
 }
 const fmtPlain = (n, d = 0) => plainFormatter(d).format(n);
+/* Material amounts: whole units when the batch rounds to them, else up to 2 decimals. */
+const fmNum2 = (n) =>
+	n == null || !isFinite(n)
+		? "—"
+		: Math.abs(n - Math.round(n)) < 0.005
+			? nfInt.format(Math.round(n))
+			: plainFormatter(2).format(n);
 const pctFormatters = new Map();
 function pctFormatter(d) {
 	let f = pctFormatters.get(d);
@@ -451,6 +482,16 @@ function kindOfPath(path) {
 	if (path.includes("/markets/") && path.includes("/orders/")) return "market";
 	if (path.includes("/universe/structures/")) return "structure";
 	if (path.startsWith("/corporations/")) return "corp";
+	// Your open orders get their own clock: they used to share the
+	// "char" clock and only redraw the table after the whole character
+	// load (assets, corp assets, names) had finished, so a new order
+	// showed up minutes after EVE had already sent it.
+	if (
+		path.startsWith("/characters/") &&
+		path.includes("/orders/") &&
+		!path.includes("/orders/history/")
+	)
+		return "orders";
 	if (path.startsWith("/characters/")) return "char";
 	return "other";
 }
@@ -608,6 +649,7 @@ const CHEAP_POLL_MS = 3600000; // fallback for resources that send no usable Exp
    to load. */
 const GROUP_LABEL = {
 	char: "your data",
+	orders: "your orders",
 	corp: "corp wallet and assets",
 	structure: "hub structure",
 	market: "market orders",
@@ -689,6 +731,23 @@ function scheduleAutoRefresh() {
 }
 /* Load one due kind of data. */
 async function refreshGroup(group) {
+	if (group === "orders") {
+		if (!state.charId) return;
+		// Only your open orders: the one list that changes when you
+		// place, reprice or cancel an order in game. Fetching the
+		// other character lists too made the table wait for assets
+		// and corp data that have nothing to do with the order.
+		const openOrders = await esi(`/characters/${state.charId}/orders/`, {
+			auth: true,
+			paginateAll: true,
+		});
+		state.openOrders = Array.isArray(openOrders) ? openOrders : [];
+		for (const o of state.openOrders) state.myTypes.add(o.type_id);
+		await resolveNames(state.openOrders.map((o) => o.type_id));
+		updateSessionUI();
+		if (state.byType) applyFilters();
+		return;
+	}
 	if (group === "char") {
 		await refreshAccess(); // renews only when the access token itself is due
 		const { hubChanged } = (await loadCharacterData()) || {};
@@ -790,9 +849,14 @@ async function autoRefreshTick() {
 		// gets back, or from the cache entry that is still fresh.
 		for (const g of due) dueAtByGroup.delete(g);
 		updateRefreshPill();
-		for (const g of ["char", "corp", "structure", "market", "history"].filter(
-			(x) => due.includes(x),
-		)) {
+		for (const g of [
+			"orders",
+			"char",
+			"corp",
+			"structure",
+			"market",
+			"history",
+		].filter((x) => due.includes(x))) {
 			try {
 				await refreshGroup(g);
 			} catch (e) {
@@ -1340,8 +1404,19 @@ async function loadCharacterData() {
 		// paginateAll: an open-order list over one page (1000 per page) would
 		// under-count your open orders and over-state free slots, so a new
 		// SELL/BUY order showed up even with 0 slots free. Assets already
-		// paginate the same way.
-		() => esi(`/characters/${id}/orders/`, { auth: true, paginateAll: true }),
+		// paginate the same way. The .then applies the orders and redraws
+		// the table at once (on a refresh, when a table already exists), so
+		// your orders no longer wait for the slowest list in this load.
+		() =>
+			esi(`/characters/${id}/orders/`, { auth: true, paginateAll: true }).then(
+				(openOrders) => {
+					state.openOrders = openOrders;
+					for (const o of openOrders) state.myTypes.add(o.type_id);
+					if (state.hasAuth && state.byType && !state.analyzing)
+						applyFilters();
+					return openOrders;
+				},
+			),
 		() => esi(`/characters/${id}/orders/history/`, { auth: true }),
 		() => esi(`/characters/${id}/assets/`, { auth: true, paginateAll: true }),
 		() => esi(`/characters/${id}/standings/`, { auth: true }),
@@ -1730,12 +1805,13 @@ function isExtremeSpread(buyBid, sellAsk, refMedian) {
 	return true;
 }
 /* No margin, volume, ISK/day, spread or capital cut is made. Every item
-   with an action you can do now is listed, sells first (a sell frees
-   capital for future trades), then best ISK/day (the default sort) —
-   except for your free order slots: only as many new orders are
-   suggested as you have free slots, and a new sell wins a slot over a
-   fresh buy (see applySlotBudget). Reprice and cancel steps need no
-   new slot, so they are always shown. */
+   with an action you can do now is listed, buy-to-melt first, then melt
+   or sell of stock you hold, which frees capital, then best ISK/day (the
+   default sort) — except for your free order slots: only as many new
+   orders are suggested as you have free slots, and a buy-to-melt wins
+   a slot over melt/sell of held stock and over a fresh buy (see
+   applySlotBudget). A held-stock melt needs no slot. Reprice and cancel
+   steps need no new slot, so they are always shown. */
 function renderListInfo(count) {
 	const t = $("autoFilterText");
 	if (!t) return;
@@ -1747,8 +1823,8 @@ function renderListInfo(count) {
 	const slotText =
 		free == null
 			? ""
-			: ` New sell orders win free slots over new buys; ${free} free slot${free === 1 ? "" : "s"} in all.`;
-	t.textContent = `All ${count} item(s) with an action you can do now within your free slots and your wallet. Order: sells first (they free capital for future trades), then best ISK/day. Buys use only the wallet left after sells.${slotText}`;
+			: ` New buy-to-melt orders win free slots over new sells and buys; ${free} free slot${free === 1 ? "" : "s"} in all.`;
+	t.textContent = `All ${count} item(s) with an action you can do now within your free slots and your wallet. Order: buy-to-melt first, then melt or sell of stock you hold, then best ISK/day. Buys use only the wallet left after buy-to-melt and held stock.${slotText}`;
 }
 function prefilterCandidates(byType) {
 	const fees = feesFor(state.hubIsUpwell);
@@ -1762,20 +1838,24 @@ function prefilterCandidates(byType) {
 	for (const [tid, book] of byType) {
 		const bestBuy = bestOf(book.buys, true),
 			bestSell = bestOf(book.sells, false);
-		if (bestBuy == null || bestSell == null) continue;
-		const buyBid = overbid(bestBuy),
-			sellAsk = undercut(bestSell);
+		if (bestBuy == null) continue;
+		const buyBid = overbid(bestBuy);
+		const sellAsk = bestSell == null ? buyBid : undercut(bestSell);
 		const buyCost = buyBid * (1 + fees.broker);
-		const profitUnit = sellAsk * (1 - fees.salesTax - fees.broker) - buyCost;
+		const profitUnit =
+			bestSell == null ? -Infinity : sellAsk * (1 - fees.salesTax - fees.broker) - buyCost;
 		const mineOrHeld = myHubTypes.has(tid) || heldHubTypes.has(tid);
+		const meltGain = meltBuyGainFor(byType, tid, fees);
+		const meltHeldGain = mineOrHeld ? meltHeldGainFor(byType, tid, fees) : null;
+		const meltOk = (meltGain != null && meltGain > 0) || (meltHeldGain != null && meltHeldGain > 0);
 		// Not a profit test: a row you hold or have an order on can still have
 		// a sell, reprice or cancel action even when the fresh-buy flip does
 		// not pay. Only a row with neither a paying flip nor your own
 		// stock/order here can have no action at all, so only that one is
 		// left out of the (expensive) history fetch. buildRows still decides
 		// with buildActions() whether a row is shown.
-		if (profitUnit <= 0 && !mineOrHeld) continue;
-		cand.push({ tid, profitUnit, prio: mineOrHeld ? 1 : 0 });
+		if (profitUnit <= 0 && !mineOrHeld && !meltOk) continue;
+		cand.push({ tid, profitUnit: meltOk ? Math.max(profitUnit, meltGain || 0, meltHeldGain || 0) : profitUnit, prio: mineOrHeld ? 1 : 0 });
 	}
 	// History is fetched best-first, so if ESI rate limits stop the fetch
 	// early, the strongest candidates are the ones already ranked.
@@ -2003,7 +2083,28 @@ function loadStoredHistory(regionId) {
 	}
 	return out;
 }
-async function fetchHistory(regionId, typeIds, onProgress) {
+let histLoadActive = null;
+let histBgSeq = 0;
+async function fetchHistory(regionId, typeIds, onProgress, bgSeq = 0) {
+	// One history load at a time, whatever the caller. The background
+	// loader and analyze() both call this; before, a background load
+	// kept fetching after a new load started, so the same items were
+	// asked for twice at once. A new call waits for the active one,
+	// then re-checks the cache (the first load fills it, so the wait
+	// usually costs no request). Stale background runs also stop:
+	// they check histBgSeq in the worker loop below.
+	if (bgSeq && histBgSeq !== bgSeq) return new Map();
+	while (histLoadActive) await histLoadActive.catch(() => {});
+	let release;
+	histLoadActive = new Promise((res) => (release = res));
+	try {
+		return await fetchHistoryInner(regionId, typeIds, onProgress, bgSeq);
+	} finally {
+		histLoadActive = null;
+		release();
+	}
+}
+async function fetchHistoryInner(regionId, typeIds, onProgress, bgSeq = 0) {
 	// 12 history requests at a time. Before, 4 at a time capped the
 	// load at roughly 1,000 items a second while each request took a
 	// quarter of a second. The rate-limit guards below still stop the
@@ -2044,6 +2145,9 @@ async function fetchHistory(regionId, typeIds, onProgress) {
 	const queue = todo; // every candidate, best first; the rate-limit guard below stops the fetch if ESI says slow down
 	await mapLimit(queue, CONC, async (tid) => {
 		if (limited) return;
+		// Stop a stale background run at the next item: a newer run owns
+		// the queue now. Foreground runs (no bg seq) never stop here.
+		if (bgSeq && histBgSeq !== bgSeq) return;
 		if (Date.now() < esiLimitedUntil || lowOnTokens()) {
 			limited = true;
 			return;
@@ -2133,7 +2237,6 @@ function seedHistoryFromStore(regionId, typeIds) {
 }
 /* Fetch the history still missing, write it into histMap, then rebuild
    the table. The seq token drops a slow run when a newer run starts. */
-let histBgSeq = 0;
 async function fetchMissingHistoryInBackground(regionId, typeIds, seq) {
 	const missing = typeIds.filter((tid) => !state.histMap.has(tid));
 	if (!missing.length) return;
@@ -2142,11 +2245,15 @@ async function fetchMissingHistoryInBackground(regionId, typeIds, seq) {
 	// ~1,000 arrivals a second the page spent its core on table work
 	// instead of loading history. The caller already showed the cached
 	// rows; the one rebuild below runs once, when the load ends.
-	const hist = await fetchHistory(regionId, missing, (done, total) =>
-		progress(
-			0.72 + 0.16 * (total ? done / total : 1),
-			`Market history: ${done}/${total} cached in background…`,
-		),
+	const hist = await fetchHistory(
+		regionId,
+		missing,
+		(done, total) =>
+			progress(
+				0.72 + 0.16 * (total ? done / total : 1),
+				`Market history: ${done}/${total} cached in background…`,
+			),
+		seq,
 	);
 	if (seq !== histBgSeq || !state.byType) return;
 	for (const [tid, h] of hist) state.histMap.set(tid, h);
@@ -2160,8 +2267,13 @@ async function fetchMissingHistoryInBackground(regionId, typeIds, seq) {
 	}, 1200);
 }
 async function analyze() {
-	if (state.analyzing) return;
+	if (state.analyzing) {
+		state.analyzePending = true;
+		return;
+	}
 	state.analyzing = true;
+	const reprocessQueued = state.analyzePending;
+	state.analyzePending = false;
 	try {
 		readHubControls();
 		if (!state.hubId || !state.regionId) {
@@ -2231,7 +2343,7 @@ async function analyze() {
 					0.05 + 0.55 * (done / total),
 					`Region orders: page ${done}/${total}…`,
 				),
-			freshHub,
+			freshHub || reprocessQueued,
 		);
 		if (orders === null) {
 			// ETag revalidation: 304, nothing changed
@@ -2269,6 +2381,8 @@ async function analyze() {
 					progress(0.72, `Item names: ${done}/${total}…`),
 				); // same step, still loading names
 		}
+		await loadAdjustedPrices();
+		await loadReprocessing(byType); // melt data each load; names above feed the compressed check
 		const candIds = [
 			...new Set([...prefilterCandidates(byType), ...heldTypeIds(byType)]),
 		];
@@ -2355,6 +2469,7 @@ async function analyze() {
 		}
 	} finally {
 		state.analyzing = false;
+		if (state.analyzePending) analyze();
 	}
 }
 /* Rebuild the table from already-loaded market data, with no
@@ -2365,6 +2480,12 @@ async function applyFilters() {
 	if (!state.byType) {
 		scheduleAnalyze();
 		return;
+	}
+	// Refresh melt data with the same cycle as market data. analyze() does
+	// this on a full load; this path covers token/location rebuilds.
+	if (state.hasAuth) {
+		await loadAdjustedPrices();
+		await loadReprocessing(state.byType);
 	}
 	state.rows = buildRows(state.byType, state.histMap);
 	renderTable();
@@ -2453,17 +2574,19 @@ function buildRows(byType, hist) {
 		}
 	}
 	const rows = [];
+	const matNetCache = new Map(); // material price after fees, per type, this build
 	for (const [tid, book] of byType) {
 		const name = state.names.get(tid) || "Type " + tid;
 		const bestBuy = bestOf(book.buys, true);
 		const bestSell = bestOf(book.sells, false);
-		if (bestBuy == null || bestSell == null) continue;
+		if (bestBuy == null) continue;
 		const buyBid = overbid(bestBuy); // beat the top buy by a tick
-		const sellAsk = undercut(bestSell); // beat the lowest sell by a tick
+		const sellAsk = bestSell == null ? buyBid : undercut(bestSell); // beat the lowest sell by a tick; no sell order: keep only for the melt comparison, never as a real sell price
 		// Round-trip economics for 1 unit: buy at buyBid (pay broker on buy order), sell at sellAsk (sales tax + broker on sell order? broker is paid on order creation)
 		const buyCost = buyBid * (1 + fees.broker);
-		const sellNet = sellAsk * (1 - fees.salesTax - fees.broker);
-		const profitUnit = sellNet - buyCost;
+		const sellNet =
+			bestSell == null ? null : sellAsk * (1 - fees.salesTax - fees.broker);
+		const profitUnit = sellNet == null ? -Infinity : sellNet - buyCost;
 		const margin = buyBid > 0 ? profitUnit / buyCost : 0;
 		const h = hist.get(tid);
 		// h is either raw ESI rows (fresh fetch) or a stored stats entry.
@@ -2479,7 +2602,8 @@ function buildRows(byType, hist) {
 			sparkPts = compactHistory(h || []).slice(-30).map((x) => [x.date, x.average, x.volume]);
 		}
 		const volDay = hs.volDay;
-		const avgDay = hs.avgDay != null ? hs.avgDay : (bestBuy + bestSell) / 2;
+		const avgDay =
+			hs.avgDay != null ? hs.avgDay : bestSell == null ? buyBid : (bestBuy + bestSell) / 2;
 		const competition = book.buys.length + book.sells.length;
 		const capital = buyCost * Math.max(1, Math.min(volDay || 1, 50));
 		const mine = myOpenTypes.has(tid);
@@ -2575,8 +2699,48 @@ function buildRows(byType, hist) {
 			bestSellExMe,
 			wideSpread: false,
 			iskPerDay: profitUnit * volDay,
+			reprocess: null, // filled below when melting beats selling/buying
 			actionText: "", // filled just below, once the row exists
 		};
+		// Reprocessing question, settled once per row: melted value
+		// (materials after your sell fees) against sell-as-is net for
+		// stock you hold, and against the buy cost for a fresh buy.
+		// buildActions shows both choices for held stock: sell as-is, or
+		// reprocess. gainHeld uses the real sell net when a sell exists;
+		// with no sell order it falls back to the buy cost, so buy-to-melt
+		// is still judged on its own merit.
+		const rv = reprocessValue(row, byType, matNetCache);
+		if (rv && rv.perUnit > 0) {
+			const heldBase = sellNet == null ? buyCost : sellNet;
+			row.reprocess = {
+				...rv,
+				netPerUnit: sellNet == null ? null : sellNet, // sell this unit as-is, after fees; null = no sell order here
+				gainHeld: rv.perUnit - heldBase,
+				gainBuy: rv.perUnit - buyCost,
+				buyCost,
+			};
+		}
+		// Buy-to-melt buys whole batches only. The plain buy cap (50 units)
+		// can be below one batch (100 for ore), so resize here: at least
+		// one batch if the wallet can pay for it, else 0, capped by one
+		// day of volume rounded up to whole batches and by the wallet.
+		if (row.reprocess && row.reprocess.gainBuy > 0) {
+			const b = Math.max(1, row.reprocess.portion || 1);
+			const wantByVol = volDay > 0 ? Math.ceil(volDay / b) * b : b;
+			let q = Math.max(row.buyQtyPlan, wantByVol);
+			q = Math.ceil(q / b) * b;
+			if (capPool > 0 && buyCost > 0)
+				q = Math.min(q, Math.floor(capPool / buyCost / b) * b);
+			row.buyQtyPlan = q; // 0 = cannot afford one full batch
+		}
+		// Buy-to-melt rows rank by the melt gain, not by the (often negative)
+		// sell-as-is flip, so they sort and size like other paying buys.
+		if (row.reprocess && row.reprocess.gainBuy > profitUnit) {
+			row.profitUnit = row.reprocess.gainBuy;
+			row.margin = buyCost > 0 ? row.reprocess.gainBuy / buyCost : 0;
+			row.iskPerDay = row.profitUnit * volDay;
+			row.capital = buyCost * Math.max(1, Math.min(volDay || 1, 50));
+		}
 		const rowSteps = buildActions(row);
 		row.actionText = rowSteps.map((a) => `${a.text}`).join(" Then: ");
 		row.wideSpread = isExtremeSpread(buyBid, sellAsk, hs.refMedian); // flagged, not hidden
@@ -2587,10 +2751,10 @@ function buildRows(byType, hist) {
 		if (!rowSteps.length) continue; // only actions you can actually perform now
 		rows.push(row);
 	}
-	applySlotBudget(rows); // new orders only up to your free slots, sells first
-	applyCapitalBudget(rows); // steps only up to your wallet balance, sells then buys
-	// Default order is sell first, then best ISK/day: selling frees capital
-	// for future trades, and the user can still re-sort by any column.
+	applySlotBudget(rows); // new orders only up to your free slots, buy-to-melt first
+	applyCapitalBudget(rows); // steps only up to your wallet balance, buy-to-melt then held stock then buys
+	// Default order is buy-to-melt first, then melt or sell of stock you
+	// hold, then best ISK/day: the user can still re-sort by any column.
 	const ranks = new Map(rows.map((r) => [r, rowStepRank(r)]));
 	rows.sort((a, b) => {
 		const av = a[state.sortKey],
@@ -2629,6 +2793,302 @@ function daysOld(iso) {
    Returns only steps the trader can perform now (see buildActions):
      { kind: "buy"|"sell"|"reprice-buy"|"reprice-sell"|"cancel", qty, price, ... }
    The competitor price is the best price that is not your own order. */
+/* === Reprocessing ===
+   Half melts back at a plain station (50% base yield). Ore and ice
+   gain +3%/level from Reprocessing, +2%/level from Reprocessing
+   Efficiency, and +2%/level from one ore-family skill. Modules,
+   ships and ammo gain only +2%/level (max 55%) from Scrapmetal
+   Processing. Upwell structures give a better base (50-52%); we do
+   not know your structure's rigs, so we assume 50% and say so.
+   YIELD here is the share of the SDE material list you get back:
+   yieldFactor = 0.5 * skill multipliers (NOT (50+rig)*... percent
+   points). Material quantities in SDE typeMaterials are per
+   portionSize units (100 for ore and compressed ore, 1 for Batch Compressed and for ice), so
+   per inventory unit = quantity / portionSize. Materials are valued
+   at the hub's lowest sell price minus your sales tax and broker
+   fee. If any material has no sell price at this hub we give up:
+   a half-known value could suggest a loss.
+   NPC stations also charge a reprocessing tax: an ISK cost, not lost
+   materials. It is a percent of the value of the materials you get
+   back, priced at CCP's adjusted price (ESI /markets/prices/), not
+   at your sell price. The rate starts at 5% with 0 standing and
+   falls 0.75% per standing point to 0% at 6.67, using the higher of
+   your personal and your corporation standing with the station
+   owner. Player structures set their own tax; we do not know it, so
+   we assume 0% there and say so. */
+const ORE_SKILL_BY_GROUP = {
+	450: "complexOre", 451: "complexOre", 461: "complexOre",
+	452: "variegatedOre", 453: "variegatedOre", 467: "variegatedOre",
+	454: "coherentOre", 455: "coherentOre", 456: "coherentOre",
+	457: "coherentOre", 469: "coherentOre",
+	458: "simpleOre", 459: "simpleOre", 460: "simpleOre", 462: "simpleOre",
+	4513: "simpleOre", 4514: "coherentOre", 4515: "complexOre",
+	4516: "complexOre", 4029: "abyssalOre", 4030: "abyssalOre",
+	4031: "abyssalOre", 4915: "erraticOre", 468: "mercoxit",
+	4755: "variegatedOre", 4756: "coherentOre", 4757: "complexOre",
+	4758: "complexOre", 4759: "coherentOre",
+	1884: "moonUbiquitous", 1920: "moonCommon", 1921: "moonUncommon",
+	1922: "moonRare", 1923: "moonExceptional",
+};
+const ICE_GROUP = 465;
+let reprocLoadSeq = 0;
+async function loadReprocessing(byType) {
+	if (!state.hasAuth || !byType) return;
+	const seq = ++reprocLoadSeq;
+	try {
+		const [tmRows, typeRows, dogmaRows] = await Promise.all([
+			sdeTable("typeMaterials"),
+			sdeTable("types"),
+			sdeTable("typeDogma").catch(() => null), // melt bonuses; fallback numbers if this fails
+		]);
+		if (seq !== reprocLoadSeq) return; // a newer load owns the state
+		const tm = new Map(tmRows.map((r) => [r.typeID, r.materials || []]));
+		const typeById = new Map(typeRows.map((r) => [r.typeID, r]));
+		// Melt bonus per skill level (percent) from the SDE: attribute 379
+		// (refiningYieldMutator) on each melt skill's typeDogma row.
+		// Reprocessing is 3, every other melt skill is 2 today. Read as
+		// data so a CCP change to a bonus flows in without a code edit.
+		if (dogmaRows) {
+			const bonusByType = new Map();
+			for (const r of dogmaRows) {
+				const a = (r.dogmaAttributes || []).find((x) => x.attributeID === 379);
+				if (a && Number.isFinite(a.value)) bonusByType.set(r.typeID, a.value);
+			}
+			const mb = {};
+			for (const [key, id] of Object.entries(SKILL)) {
+				const v = bonusByType.get(id);
+				if (Number.isFinite(v) && v > 0) mb[key] = v;
+			}
+			if (mb.reprocessing != null && mb.scrapmetal != null)
+				state.meltBonus = mb;
+		}
+		const fees0 = feesFor(state.hubIsUpwell);
+		const feeFactor = 1 - fees0.salesTax - fees0.broker;
+		const matNet = new Map();
+		const matSrcOk = (tid) => {
+			let net = matNet.get(tid);
+			if (net === undefined) {
+				net = null;
+				const book = byType.get(tid);
+				const best = book ? bestOf(book.sells, false) : null;
+				if (best != null && best > 0) net = undercut(best) * feeFactor;
+				matNet.set(tid, net);
+			}
+			return net;
+		};
+		const held = new Set(heldTypeIdsAtHub());
+		const wanted = new Set(held);
+		for (const [tid, book] of byType) {
+			const mats = tm.get(tid);
+			if (!mats || !mats.length) continue;
+			const rec = typeById.get(tid);
+			if (!rec) continue;
+			const skillKey = ORE_SKILL_BY_GROUP[rec.groupID]
+				? ORE_SKILL_BY_GROUP[rec.groupID]
+				: rec.groupID === ICE_GROUP
+					? "iceProcessing"
+					: null;
+			const name = state.names.get(tid) || rec.name?.en || "";
+			const portion = /^batch compressed /i.test(name) ? 1 : rec.portionSize || 1;
+			const y = reprocYield(skillKey);
+			let perUnit = 0;
+			let ok = true;
+			for (const m of mats) {
+				const net = matSrcOk(m.materialTypeID);
+				if (net == null) { ok = false; break; }
+				perUnit += ((m.quantity || 0) / portion) * y * net;
+			}
+			if (!ok || !(perUnit > 0)) continue;
+			perUnit = Math.max(0, perUnit - reprocessTaxPerUnit({ materials: mats, portion }, y, perUnit));
+			const bb = bestOf(book.buys, true);
+			if (bb == null) continue;
+			const bs = bestOf(book.sells, false);
+			const buyCost = overbid(bb) * (1 + fees0.broker);
+			const sellNet = bs == null ? null : undercut(bs) * feeFactor;
+			if (
+				perUnit > buyCost ||
+				(sellNet != null && perUnit > sellNet)
+			)
+				wanted.add(tid);
+		}
+		const info = new Map();
+		const matIds = new Set();
+		for (const tid of wanted) {
+			const mats = tm.get(tid);
+			if (!mats || !mats.length) continue;
+			const rec = typeById.get(tid);
+			if (!rec) continue;
+			const name = state.names.get(tid) || rec.name?.en || "";
+			const portion = /^batch compressed /i.test(name) ? 1 : rec.portionSize || 1;
+			const skillKey = ORE_SKILL_BY_GROUP[rec.groupID]
+				? ORE_SKILL_BY_GROUP[rec.groupID]
+				: rec.groupID === ICE_GROUP
+					? "iceProcessing"
+					: null;
+			for (const m of mats) matIds.add(m.materialTypeID);
+			info.set(tid, { materials: mats, portion, skillKey });
+		}
+		if (matIds.size)
+			await resolveNames([...matIds].filter((t) => !state.names.has(t)));
+		if (seq !== reprocLoadSeq) return;
+		state.reproc = info;
+	} catch {
+		/* keep the last good melt data; a later refresh retries */
+	}
+}
+/* Buy-to-melt screen and history: a type with no sell order here can still
+   pay when the melted materials beat the buy cost. Held stock needs no such
+   test. Unknown material prices mean no candidate here; reprocessValue
+   re-checks exactly per row in buildRows. */
+function meltBuyGainFor(byType, tid, fees) {
+	const info = state.reproc && state.reproc.get(tid);
+	const book = byType && byType.get(tid);
+	if (!info || !book) return null;
+	const bb = bestOf(book.buys, true);
+	if (bb == null) return null;
+	const feeFactor = 1 - fees.salesTax - fees.broker;
+	const y = reprocYield(info.skillKey);
+	let perUnit = 0;
+	for (const m of info.materials) {
+		const mb = byType.get(m.materialTypeID);
+		const best = mb ? bestOf(mb.sells, false) : null;
+		if (best == null || !(best > 0)) return null;
+		perUnit += ((m.quantity || 0) / info.portion) * y * undercut(best) * feeFactor;
+	}
+	perUnit = Math.max(0, perUnit - reprocessTaxPerUnit(info, y, perUnit));
+	return perUnit - overbid(bb) * (1 + fees.broker);
+}
+function meltHeldGainFor(byType, tid, fees) {
+	const info = state.reproc && state.reproc.get(tid);
+	const book = byType && byType.get(tid);
+	if (!info || !book) return null;
+	const bs = bestOf(book.sells, false);
+	if (bs == null) return null;
+	const feeFactor = 1 - fees.salesTax - fees.broker;
+	const y = reprocYield(info.skillKey);
+	let perUnit = 0;
+	for (const m of info.materials) {
+		const mb = byType.get(m.materialTypeID);
+		const best = mb ? bestOf(mb.sells, false) : null;
+		if (best == null || !(best > 0)) return null;
+		perUnit += ((m.quantity || 0) / info.portion) * y * undercut(best) * feeFactor;
+	}
+	perUnit = Math.max(0, perUnit - reprocessTaxPerUnit(info, y, perUnit));
+	return perUnit - undercut(bs) * feeFactor;
+}
+/* NPC reprocessing tax rate (0 to 0.05) at this hub, or 0 for a
+   player structure (owner-set tax; we assume 0 and say so) or when
+   no authenticated standings/owner are known. Rate = 5% minus
+   0.75% per standing point, floored at 0, using the higher of
+   personal and corporation standing with the station owner.
+   ESI returns modified standings, which already include the
+   Connections bonus. */
+function reprocessTaxRate() {
+	if (state.hubIsUpwell || !state.stationOwner || !state.hasAuth) return 0;
+	// ESI standings are per corporation (agent and faction entries
+	// aside). The game uses the higher of personal and corporation
+	// standing with the owner; ESI exposes no separate personal
+	// corporation standing, so use the corporation standing we have.
+	// Clamp: negative standing cannot raise the rate above 5%, and
+	// 6.67+ brings it to 0.
+	const corp = state.standings.corp[state.stationOwner.corpId] || 0;
+	return Math.min(0.05, Math.max(0, 0.05 - 0.0075 * corp));
+}
+/* CCP adjusted prices (typeId -> price) for material types, loaded
+   once from ESI /markets/prices/ (public, cached 1h). Used only for
+   the reprocessing tax value. Failure keeps last good data. */
+async function loadAdjustedPrices() {
+	try {
+		const rows = await esi("/markets/prices/");
+		if (!Array.isArray(rows) || !rows.length) return;
+		const m = new Map();
+		for (const r of rows)
+			if (r.type_id && Number.isFinite(r.adjusted_price))
+				m.set(r.type_id, r.adjusted_price);
+		if (m.size) state.adjPrices = m;
+	} catch {
+		/* keep the last good prices; tax then uses sell-net value */
+	}
+}
+/* Reprocessing tax per unit melted, in ISK. Tax is charged on the
+   value of the materials you get back at CCP adjusted prices; when
+   a material has no adjusted price, fall back to its sell-net
+   value (the pre-tax perUnit share). Returns 0 when the rate is 0. */
+function reprocessTaxPerUnit(info, y, perUnitGrossSellNet) {
+	const rate = reprocessTaxRate();
+	if (!(rate > 0)) return 0;
+	let adjValue = 0;
+	let ok = true;
+	for (const m of info.materials) {
+		const adj = state.adjPrices && state.adjPrices.get(m.materialTypeID);
+		if (adj == null || !(adj > 0)) { ok = false; break; }
+		adjValue += ((m.quantity || 0) / info.portion) * y * adj;
+	}
+	if (!ok) adjValue = perUnitGrossSellNet;
+	return rate * adjValue;
+}
+/* Your yield share for one held type, from your skill levels. */
+function reprocYield(skillKey) {
+	// Bonus per level, percent. The SDE numbers (loadReprocessing) win;
+	// the fixed numbers below are only a fallback if that load failed.
+	const bonus = (key, fallback) => {
+		const v = state.meltBonus && state.meltBonus[key];
+		return Number.isFinite(v) && v > 0 ? v : fallback;
+	};
+	if (!skillKey)
+		return 0.5 * (1 + (bonus("scrapmetal", 2) / 100) * skillLvl(SKILL.scrapmetal)); // scrap: max 55%
+	const oreSkill = skillLvl(SKILL[skillKey] || 0);
+	return (
+		0.5 *
+		(1 + (bonus("reprocessing", 3) / 100) * skillLvl(SKILL.reprocessing)) *
+		(1 +
+			(bonus("reprocessingEfficiency", 2) / 100) *
+				skillLvl(SKILL.reprocessingEfficiency)) *
+		(1 + (bonus(skillKey, 2) / 100) * oreSkill)
+	);
+}
+/* Material value per unit of r, after your sell fees, or null when a
+   material has no sell price at this hub or the type cannot melt.
+   byType is this hub's order book; prices are per unit. */
+function reprocessValue(r, byType, matNetCache) {
+	const info = state.reproc && state.reproc.get(r.typeId);
+	if (!info) return null;
+	const y = reprocYield(info.skillKey);
+	const feeFactor = 1 - r.fees.salesTax - r.fees.broker;
+	let perUnit = 0;
+	const list = [];
+	for (const m of info.materials) {
+		let net = matNetCache.get(m.materialTypeID);
+		if (net === undefined) {
+			net = null;
+			const book = byType.get(m.materialTypeID);
+			const best = book ? bestOf(book.sells, false) : null;
+			if (best != null && best > 0) net = undercut(best) * feeFactor;
+			matNetCache.set(m.materialTypeID, net);
+		}
+		if (net == null) return null; // unknown price: do not guess
+		const qtyUnit = ((m.quantity || 0) / info.portion) * y;
+		perUnit += qtyUnit * net;
+		list.push({
+			tid: m.materialTypeID,
+			name: state.names.get(m.materialTypeID) || "Type " + m.materialTypeID,
+			qtyPerUnit: qtyUnit,
+			net,
+		});
+	}
+	const taxPerUnit = reprocessTaxPerUnit(info, y, perUnit);
+	perUnit = Math.max(0, perUnit - taxPerUnit);
+	return {
+		perUnit,
+		taxPerUnit,
+		taxRate: reprocessTaxRate(),
+		taxKnown: state.adjPrices != null,
+		yieldPct: y * 100,
+		list,
+		scrap: !info.skillKey,
+		portion: info.portion || 1,
+	};
+}
 /* Average price = the 30-day volume-weighted average from market history
    (histStats.avgDay). Never suggest a buy above it or a sell below it.
    No history (avgDay null) means no guard: nothing is blocked. */
@@ -2649,9 +3109,18 @@ function relistFee(fees, totalValue) {
 		totalValue * fees.broker * (1 - fees.relistDiscount),
 	);
 }
+/* Reprocessing works in full batches: portion units at a time (100 for ore and compressed ore, 1 for Batch Compressed, ice and most scrap). A buy-to-melt quantity that is not a full
+   batch leaves units you cannot melt. Round down to full batches; if
+   the wallet cannot pay for one full batch, give 0 (no step). */
+function batchQty(portion, qty, canAffordQty) {
+	const b = Math.max(1, portion || 1);
+	let q = Math.floor((qty || 0) / b) * b;
+	if (canAffordQty != null) q = Math.min(q, Math.floor(canAffordQty / b) * b);
+	return q > 0 ? q : 0;
+}
 function actionUpfrontCost(r, a) {
 	const F = r.fees;
-	if (a.kind === "buy")
+	if (a.kind === "buy" || (a.kind === "reprocess" && a.buyToMelt))
 		return (
 			a.qty * a.price + Math.max(F.brokerMinIsk, a.qty * a.price * F.broker)
 		);
@@ -2715,26 +3184,29 @@ function qtyWithinCash(r, kind, qty, price, cash) {
 	return q > 0 ? q : 0;
 }
 
-/* Sell first, buy last: a sell (or a reprice that helps a sell order
-   sell, or a cancel that frees locked escrow) brings capital back for
-   future trades, so it must never lose a free slot or wallet money to
-   a fresh buy. Lower priority number = do it earlier. A WAIT step
-   ranks by the step it is waiting to become. */
+/* Buy-to-melt first, then melt or sell stock you hold, buy last: buying
+   an item only to reprocess it (buyToMelt) is shown first. Next comes
+   melting or selling stock you already hold, which frees capital; it
+   must never lose a free slot or wallet money to a fresh buy. Lower
+   priority number = do it earlier. A WAIT step ranks by the step it
+   is waiting to become. */
 const STEP_PRIORITY = {
-	sell: 0,
-	"reprice-sell": 1,
-	cancel: 2,
-	"reprice-buy": 3,
-	buy: 4,
+	reprocess: 1,
+	sell: 1,
+	"reprice-sell": 2,
+	cancel: 3,
+	"reprice-buy": 4,
+	buy: 5,
 };
 function stepPriority(a) {
 	const k = a.kind === "wait" ? a.intendedKind : a.kind;
-	return STEP_PRIORITY[k] ?? 3;
+	if (k === "reprocess" && a.buyToMelt) return 0; // buy only to reprocess it: shown first
+	return STEP_PRIORITY[k] ?? 4;
 }
-/* Best (earliest) step priority a row offers now; 5 when it offers none. */
+/* Best (earliest) step priority a row offers now; 6 when it offers none. */
 function rowStepRank(r) {
 	const steps = buildActions(r);
-	if (!steps.length) return 5;
+	if (!steps.length) return 6;
 	return Math.min(...steps.map(stepPriority));
 }
 function sellFirstCmp(a, b, ranks) {
@@ -2742,12 +3214,12 @@ function sellFirstCmp(a, b, ranks) {
 	const rb = ranks ? ranks.get(b) : rowStepRank(b);
 	return ra - rb || b.iskPerDay - a.iskPerDay || b.profitUnit - a.profitUnit;
 }
-/* Split your wallet over the steps, sells first — the same rule
-   as applySlotBudget. A buy or sell that does not fully fit shrinks to
-   the units that fit (0 drops the step). A reprice that does not fit
-   is dropped. Cancel steps are free and always stay. The result is
-   kept on the row (_buyQtyCap, _sellQtyCap, _unaffordSteps), so the
-   detail view and copy button show the same steps. */
+/* Split your wallet over the steps, buy-to-melt first — the same
+   rule as applySlotBudget. A buy or sell that does not fully fit
+   shrinks to the units that fit (0 drops the step). A reprice that
+   does not fit is dropped. Cancel steps are free and always stay.
+   The result is kept on the row (_buyQtyCap, _sellQtyCap,
+   _unaffordSteps), so the detail view and copy button show the same steps. */
 function applyCapitalBudget(rows) {
 	let remaining = tradingCapital();
 	// Steps built once per row, before any budget field is set. Before,
@@ -2759,7 +3231,7 @@ function applyCapitalBudget(rows) {
 			r,
 			stepsOf.get(r).length
 				? Math.min(...stepsOf.get(r).map(stepPriority))
-				: 5,
+				: 6,
 		]),
 	);
 	const ordered = [...rows].sort((a, b) => sellFirstCmp(a, b, ranks));
@@ -2772,20 +3244,23 @@ function applyCapitalBudget(rows) {
 		if (!r._unaffordSteps) r._unaffordSteps = new Set();
 		return r._unaffordSteps;
 	};
-	// Pass 1 (tiers 0-2): cash-freeing steps — sells, sell reprices and
-	// cancels — across every row before any step that spends capital.
-	// Pass 2 (tiers 3-4): buy reprices, then fresh buys, sized only with
-	// the wallet left after pass 1. Sale money is NOT credited early:
-	// it reaches the wallet only when the item actually sells, so a buy
-	// is never sized on money you do not have yet.
-	for (const tier of [0, 1, 2, 3, 4]) {
+		// Pass 1 (tier 0): buy-to-melt steps, shown first. Pass 2 (tiers
+	// 1-3): cash-freeing steps — melts of held stock, sells, sell reprices
+	// and cancels — across every row. Pass 3 (tiers 4-5): buy reprices,
+	// then fresh buys, sized only with the wallet left after passes 1-2.
+	// A held-stock melt is free and always stays. Sale money is NOT
+	// credited early: it reaches the wallet only when the item actually
+	// sells, so a buy is never sized on money you do not have yet.
+	for (const tier of [0, 1, 2, 3, 4, 5]) {
 		for (const r of ordered) {
 			const rawSteps = stepsOf.get(r).filter(
 				(a) => stepPriority(a) === tier && a.kind !== "wait",
 			);
 			for (const a of rawSteps) {
-				if (a.kind === "buy") {
-					const q = qtyWithinCash(r, "buy", a.qty, a.price, remaining);
+				if (a.kind === "buy" || (a.kind === "reprocess" && a.buyToMelt)) {
+					let q = qtyWithinCash(r, "buy", a.qty, a.price, remaining);
+					if (a.kind === "reprocess" && a.buyToMelt)
+						q = batchQty(r.reprocess && r.reprocess.portion, q);
 					r._buyQtyCap = q;
 					if (q > 0) {
 						remaining -= actionUpfrontCost(r, {
@@ -2832,15 +3307,16 @@ function applyCapitalBudget(rows) {
    Reprice and cancel steps reuse an order you already have. */
 function actionNeedsSlot(r, a) {
 	if (a.kind === "buy") return true;
+	if (a.kind === "reprocess" && a.buyToMelt) return true;
 	if (a.kind === "sell") return !r.mySellOrders.length;
 	return false;
 }
-/* Give your free slots to new orders, sells first: a new sell order
-   turns stock you already hold into wallet money for future trades,
-   so it wins a slot over any fresh buy. Within the same kind the best
-   ISK/day wins. Rows past the limit lose only their new-order steps:
-   a row with a reprice or cancel step stays, a row with nothing left
-   is dropped. Rows keep their result in slotGranted, so the detail
+/* Give your free slots to new orders, buy-to-melt first: a buy-to-melt
+   order wins a slot over a new sell of stock you hold and over any
+   fresh buy. A held-stock melt needs no slot. Within the same kind the
+   best ISK/day wins. Rows past the limit lose only their new-order
+   steps: a row with a reprice or cancel step stays, a row with nothing
+   left is dropped. Rows keep their result in slotGranted, so the detail
    view and the copy button (which call buildActions again) show the
    same steps. */
 function applySlotBudget(rows) {
@@ -3045,7 +3521,34 @@ function buildActions(r) {
 				? Math.min(r.buyQtyPlan, r._buyQtyCap)
 				: r.buyQtyPlan;
 		qty = qtyWithinCash(r, "buy", qty, r.buyPriceForMe, cap);
-		if (qty > 0 && unitNet > 0 && !aboveAvg(r, r.buyPriceForMe)) {
+		// Reprocessing needs full batches. If melt pays, size the buy to
+		// whole batches only, so no bought unit is left unmeltable.
+		if (r.reprocess && r.reprocess.perUnit - unitCost > 0)
+			qty = batchQty(r.reprocess.portion, qty);
+		const hasSell = r.bestSell != null;
+		const sellPays = hasSell && unitNet > 0;
+		const meltPays = r.reprocess && r.reprocess.perUnit - unitCost > 0;
+		if (qty > 0 && meltPays && (!sellPays || r.reprocess.perUnit - unitCost > unitNet) && !aboveAvg(r, r.buyPriceForMe)) {
+			// Buy before reprocessing. If selling as-is also pays, the
+			// text says so; the buy step stays the comparison, not a
+			// second order to place.
+			const rp = r.reprocess;
+			const meltUnitGain = rp.perUnit - unitCost;
+const taxTxt = rp.taxRate > 0 ? ` Reprocessing tax here: ${fmtPct(rp.taxRate, 2)} of the melt value (${fmtIsk(rp.taxPerUnit)} per unit${rp.taxKnown ? "" : ", estimated from sell prices"}).` : state.hubIsUpwell ? ` Player-structure reprocessing tax is set by the owner; assumed 0% here.` : "";
+			const outTxt = rp.list
+				.map((m) => `${fmNum2(m.qtyPerUnit * qty)} ${m.name}`)
+				.join(", ");
+			steps.push({
+				kind: "reprocess",
+				buyToMelt: true,
+				qty,
+				price: r.buyPriceForMe,
+				short: `${fmtNum(qty)} × ${fmtPrice(r.buyPriceForMe)} · +${fmtIsk(meltUnitGain * qty)} melt${rp.portion > 1 ? ` · batches of ${fmtNum(rp.portion)}` : ""}`,
+				text: `Buy ${fmtNum(qty)} for ${fmtIsk(r.buyPriceForMe)} each (total ${fmtIsk(qty * r.buyPriceForMe)}), then reprocess them: you get ${outTxt}, worth ${fmtIsk(rp.perUnit * qty)} after fees and reprocessing tax at ${fmtPct(rp.yieldPct / 100, 0)} yield, ${fmtIsk(meltUnitGain)} more per unit than the buy cost${sellPays ? ` (selling as-is pays ${fmtIsk(unitNet)} per unit)` : hasSell ? `. Selling as-is does not pay here` : `. No sell order for this item here`}.${taxTxt} (Yield assumes a 50% base: a plain station, or an Upwell structure with no rig counted.)`,
+				list: rp.list.map((m) => ({ ...m, qty: m.qtyPerUnit * qty })),
+				gain: meltUnitGain * qty,
+			});
+		} else if (qty > 0 && sellPays && !aboveAvg(r, r.buyPriceForMe)) {
 			steps.push({
 				kind: "buy",
 				qty,
@@ -3055,12 +3558,23 @@ function buildActions(r) {
 		}
 	}
 
+	// meltHeld is set below when melting stock you hold beats selling
+	// it as-is. It no longer replaces the SELL step: both choices show,
+	// so you can pick sell or reprocess at once. It needs no text
+	// wait for the stock list to refresh; heldHubQty is already in the row.
+	const meltHeld =
+		r.heldHubQty > 0 &&
+		!r.mySellOrders.length &&
+		r.reprocess &&
+		r.reprocess.gainHeld > 0 &&
+		batchQty(r.reprocess.portion, r.heldHubQty) > 0; // at least one full batch held
 	// Sell stock already held here (yours, the corp hangar, or corp
 	// deliveries): only when you have no sell order open for this item.
 	// If an order is open, it already sells the item; extra held units
 	// join it only when the game asks for more. A new sell order also
-	// needs a free slot.
-	if (r.heldHubQty > 0 && !r.mySellOrders.length && sellSlotOk) {
+	// needs a free slot. Both are shown when melt pays more; pick one
+	// for a given unit, do not do both with the same unit.
+	if (r.heldHubQty > 0 && !r.mySellOrders.length && r.bestSell != null && sellSlotOk) {
 		const netUnit = r.sellPriceForMe * (1 - r.fees.salesTax - r.fees.broker);
 		// Units whose broker fee the wallet can pay now, also held down by
 		// the shared-wallet split in applyCapitalBudget.
@@ -3074,9 +3588,29 @@ function buildActions(r) {
 				kind: "sell",
 				qty,
 				price: r.sellPriceForMe,
-				text: `Sell ${fmtNum(qty)} you already hold here for ${fmtIsk(r.sellPriceForMe)} each (total ${fmtIsk(qty * r.sellPriceForMe)}).${r.sellTargetExMe != null ? " One tick below the lowest sell of " + fmtIsk(r.bestSellExMe != null ? r.bestSellExMe : r.sellTargetExMe) + "." : ""}`,
+				text: meltHeld
+					? `Sell ${fmtNum(qty)} you already hold here for ${fmtIsk(r.sellPriceForMe)} each (total ${fmtIsk(qty * r.sellPriceForMe)}), or reprocess the full batches below (${fmtNum(batchQty(r.reprocess.portion, r.heldHubQty))} of your ${fmtNum(r.heldHubQty)}) for ${fmtIsk(r.reprocess.gainHeld * batchQty(r.reprocess.portion, r.heldHubQty))} more. Pick one for a given unit.${r.sellTargetExMe != null ? " One tick below the lowest sell of " + fmtIsk(r.bestSellExMe != null ? r.bestSellExMe : r.sellTargetExMe) + "." : ""}`
+					: `Sell ${fmtNum(qty)} you already hold here for ${fmtIsk(r.sellPriceForMe)} each (total ${fmtIsk(qty * r.sellPriceForMe)}).${r.sellTargetExMe != null ? " One tick below the lowest sell of " + fmtIsk(r.bestSellExMe != null ? r.bestSellExMe : r.sellTargetExMe) + "." : ""}`,
 			});
 		}
+	}
+	if (meltHeld) {
+		const rp = r.reprocess;
+		// Only full batches melt. units left over stay for the sell step.
+		const qty = batchQty(rp.portion, r.heldHubQty);
+		const outTxt = rp.list
+			.map((m) => `${fmNum2(m.qtyPerUnit * qty)} ${m.name}`)
+			.join(", ");
+		const taxTxt = rp.taxRate > 0 ? ` Reprocessing tax here: ${fmtPct(rp.taxRate, 2)} of the melt value (${fmtIsk(rp.taxPerUnit)} per unit${rp.taxKnown ? "" : ", estimated from sell prices"}).` : state.hubIsUpwell ? ` Player-structure reprocessing tax is set by the owner; assumed 0% here.` : "";
+		if (qty > 0) steps.push({
+			kind: "reprocess",
+			qty,
+			price: rp.perUnit,
+			short: `+${fmtIsk(rp.gainHeld * qty)} more`,
+			text: `Reprocess ${fmtNum(qty)} you hold here instead of selling as-is: you get ${outTxt}, worth ${fmtIsk(rp.perUnit * qty)} after fees and reprocessing tax at ${fmtPct(rp.yieldPct / 100, 0)} yield, ${fmtIsk(rp.gainHeld)} more per unit than selling for ${fmtIsk(rp.netPerUnit)} each.${taxTxt} (Yield assumes a 50% base: a plain station, or an Upwell structure with no rig counted.)`,
+			list: rp.list.map((m) => ({ ...m, qty: m.qtyPerUnit * qty })),
+			gain: rp.gainHeld * qty,
+		});
 	}
 	for (const o of r.mySellOrders) {
 		if (
@@ -3111,11 +3645,16 @@ function buildActions(r) {
 const ACTION_VERB = {
 	buy: "BUY",
 	sell: "SELL",
+	reprocess: "REPROCESS",
 	"reprice-buy": "REPRICE BUY",
 	"reprice-sell": "REPRICE SELL",
 	cancel: "CANCEL",
 	wait: "WAIT",
 };
+function actionVerb(a) {
+	if (a && a.kind === "reprocess" && a.buyToMelt) return "BUY THEN REPROCESS";
+	return ACTION_VERB[a?.kind] || (a?.kind || "").toUpperCase();
+}
 function actionShort(a) {
 	if (!a) return "—";
 	if (a.short) return a.short;
@@ -3252,8 +3791,11 @@ function renderTable() {
 			if (!isStatic) line.type = "button";
 			const short = actionShort(a);
 			line.title =
-				isStatic
-					? a.text
+				isStatic || a.kind === "reprocess"
+					? a.text +
+							(a.kind === "reprocess"
+								? " — " + (a.buyToMelt ? "Click to copy the buy price and open the item in game." : "Click to copy what you get back.")
+								: "")
 					: a.text +
 						" — Copy " +
 						fmtPriceCopy(a.price) +
@@ -3265,7 +3807,7 @@ function renderTable() {
 			const verb = el(
 				"span",
 				"actverb " + a.kind,
-				ACTION_VERB[a.kind] || a.kind.toUpperCase(),
+				actionVerb(a),
 			);
 			const detail = el("span", "actdetail", short);
 			line.appendChild(verb);
@@ -3373,6 +3915,19 @@ async function onActionClick(r, a) {
 		toast(a.text, 9000);
 		return;
 	}
+	if (a && a.kind === "reprocess" && !a.buyToMelt) {
+		const txt = (a.list || [])
+			.map((m) => `${m.name} x${fmNum2(m.qty)}`)
+			.join("\n");
+		const copied = await copyText(txt);
+		toast(
+			(copied ? "Copied what you get back from " + r.name + ": " : "You get back: ") +
+				txt.split("\n").join(", ") +
+				". Sell the materials at this hub after you melt.",
+			9000,
+		);
+		return;
+	}
 	// Suggested price for THIS step (buy/sell/reprice/cancel all carry it).
 	const price =
 		a && a.price != null
@@ -3430,7 +3985,7 @@ function copyPrices(r) {
 	const stepsTxt = acts
 		.map(
 			(a, i) =>
-				`${i + 1}. ${ACTION_VERB[a.kind] || a.kind.toUpperCase()}: ${a.text}`,
+				`${i + 1}. ${actionVerb(a)}: ${a.text}`,
 		)
 		.join("\n");
 	const txt = `${r.name} (${r.typeId}) @ ${state.hubName || state.hubId}\nDo this:\n${stepsTxt}\nEst. profit/unit after fees: ${fmtIsk(r.profitUnit)} (${fmtPct(r.margin, 1)}) · vol/day ${fmtNum(r.volDay)}`;
@@ -3541,21 +4096,24 @@ function showDetail(r) {
 					? buildActions(r)
 							.map((a, i) =>
 								a.kind === "wait"
-									? `<div class="actstep ${a.kind}" title="${esc(a.text)}"><span class="actverb ${a.kind}">${ACTION_VERB[a.kind] || a.kind.toUpperCase()}</span> ${esc(a.text)}</div>`
-									: `<button type="button" class="actstep ${a.kind}" data-act="${i}" title="Copy ${fmtPriceCopy(a.price)} ISK and open ${esc(r.name)} in your in-game market window"><span class="actverb ${a.kind}">${ACTION_VERB[a.kind] || a.kind.toUpperCase()}</span> ${esc(a.text)}</button>`,
+									? `<div class="actstep ${a.kind}" title="${esc(a.text)}"><span class="actverb ${a.kind}">${actionVerb(a)}</span> ${esc(a.text)}</div>`
+									: a.kind === "reprocess"
+									? `<button type="button" class="actstep ${a.kind}" data-act="${i}" title="${esc(a.text)} ${a.buyToMelt ? "Click to copy the buy price and open the item." : "Click to copy what you get back."}"><span class="actverb ${a.kind}">${actionVerb(a)}</span> ${esc(a.text)}</button>`
+									: `<button type="button" class="actstep ${a.kind}" data-act="${i}" title="Copy ${fmtPriceCopy(a.price)} ISK and open ${esc(r.name)} in your in-game market window"><span class="actverb ${a.kind}">${actionVerb(a)}</span> ${esc(a.text)}</button>`,
 							)
 							.join("")
 					: '<p class="muted small">No action you can perform right now for this item.</p>'
 			}</div><h3>Suggested action</h3><dl class="kv">
         <dt>Best buy now</dt><dd>${fmtIsk(r.bestBuy)}</dd>
         <dt>Your buy bid</dt><dd>${aboveAvg(r, r.buyBid) ? "— (above the average price)" : fmtIsk(r.buyBid)}</dd>
-        <dt>Lowest sell now</dt><dd>${fmtIsk(r.bestSell)}</dd>
-        <dt>Your sell ask</dt><dd>${belowAvg(r, r.sellAsk) ? "— (below the average price)" : fmtIsk(r.sellAsk)}</dd>
+        <dt>Lowest sell now</dt><dd>${r.bestSell == null ? "no sell order" : fmtIsk(r.bestSell)}</dd>
+        <dt>Your sell ask</dt><dd>${r.bestSell == null ? "no sell order" : belowAvg(r, r.sellAsk) ? "— (below the average price)" : fmtIsk(r.sellAsk)}</dd>
         <dt>Est. profit / unit</dt><dd class="${r.profitUnit >= 0 ? "pos" : "neg"}">${fmtIsk(r.profitUnit)}</dd>
         <dt>Margin after fees</dt><dd>${fmtPct(r.margin, 2)}</dd>
         <dt>Volume / day (30d)</dt><dd>${fmtNum(r.volDay)}</dd>
         <dt>Est. ISK / day</dt><dd>${fmtIsk(r.iskPerDay)}</dd>
         <dt>Orders competing</dt><dd>${r.buyOrders} buy · ${r.sellOrders} sell</dd>
+        ${r.reprocess && (r.heldHubQty > 0 || r.reprocess.gainBuy > 0) ? `<dt>Melt yield (yours)</dt><dd>${fmtPct(r.reprocess.yieldPct / 100, 1)}</dd><dt>Value after melt / unit</dt><dd>${fmtIsk(r.reprocess.perUnit)}</dd><dt>Reprocessing tax / unit</dt><dd>${r.reprocess.taxRate > 0 ? fmtIsk(r.reprocess.taxPerUnit) + " (" + fmtPct(r.reprocess.taxRate, 2) + (r.reprocess.taxKnown ? "" : ", from sell prices") + ")" : state.hubIsUpwell ? "owner-set; assumed 0%" : fmtIsk(0)}</dd><dt>Sell as-is net / unit</dt><dd>${r.reprocess.netPerUnit == null ? "no sell order" : fmtIsk(r.reprocess.netPerUnit)}</dd><dt>Melt gain if held / unit</dt><dd class="${r.reprocess.gainHeld >= 0 ? "pos" : "neg"}">${fmtIsk(r.reprocess.gainHeld)}</dd><dt>Melt gain if bought / unit</dt><dd class="${r.reprocess.gainBuy >= 0 ? "pos" : "neg"}">${fmtIsk(r.reprocess.gainBuy)}</dd>` : ""}
       </dl>
       <div class="row wrapgap" style="margin-top:10px">
         <button type="button" class="btn mini primary" id="detCopy">Copy actions</button>
@@ -3566,7 +4124,7 @@ function showDetail(r) {
         <dt>Sales tax</dt><dd>${fmtPct(fees.salesTax, 2)} (Accounting ${fees.accLvl})</dd>
         <dt>Buy-side cost</dt><dd>${fmtIsk(buyCostUnit)}</dd>
         <dt>Sell-side fees</dt><dd>${fmtIsk(sellFeesUnit)}</dd>
-        <dt>Relist a ${fmtIsk(r.sellAsk)} order</dt><dd>≈ ${belowAvg(r, r.sellAsk) ? "— (below the average price)" : fmtIsk(relistCost(r.sellAsk))} (−${fmtPct(fees.relistDiscount, 0)} relist discount, ABR ${fees.abrLvl})</dd>
+        <dt>Relist a ${r.bestSell == null ? "—" : fmtIsk(r.sellAsk) + " order"}</dt><dd>≈ ${r.bestSell == null ? "no sell order" : belowAvg(r, r.sellAsk) ? "— (below the average price)" : fmtIsk(relistCost(r.sellAsk))} (−${fmtPct(fees.relistDiscount, 0)} relist discount, ABR ${fees.abrLvl})</dd>
         <dt>Break-even sell</dt><dd>${fmtIsk(buyCostUnit / (1 - fees.salesTax - fees.broker))}</dd>
       </dl><p class="muted small">Broker fee is paid when an order is created/modified; sales tax on sale. Upwell: 0.5% SCC + owner % (assumed total ${fmtPct(fees.broker, 2)} here).</p></div>
       <div class="detbox"><h3>30-day history (region)</h3><canvas class="spark" id="spark" width="640" height="220" aria-label="Price history chart"></canvas>
@@ -3587,11 +4145,13 @@ function showDetail(r) {
 			r.name,
 			r.actionText || "",
 			aboveAvg(r, r.buyBid) ? "" : r.buyBid,
-			belowAvg(r, r.sellAsk) ? "" : r.sellAsk,
+			belowAvg(r, r.sellAsk) || r.bestSell == null ? "" : r.sellAsk,
 			r.profitUnit,
 			r.margin,
 			r.volDay,
 			r.iskPerDay,
+			r.reprocess ? r.reprocess.perUnit : "",
+			r.reprocess ? r.reprocess.gainHeld : "",
 		].join(",");
 		if (navigator.clipboard?.writeText)
 			navigator.clipboard.writeText(csv).then(() => toast("CSV row copied"));
@@ -3646,7 +4206,7 @@ function drawSpark(cv, hist) {
 /* ---------- CSV export ---------- */
 function exportCsv() {
 	const head =
-		"type_id,item,do_this_now,buy_qty_plan,buy_price_for_you,sell_qty_plan,sell_price_for_you,best_buy,suggested_buy,best_sell,suggested_sell,profit_per_unit,margin_pct,vol_per_day,est_isk_per_day,capital_1day,orders_at_hub,trend,you_hold,order_open";
+		"type_id,item,do_this_now,buy_qty_plan,buy_price_for_you,sell_qty_plan,sell_price_for_you,best_buy,suggested_buy,best_sell,suggested_sell,profit_per_unit,margin_pct,vol_per_day,est_isk_per_day,capital_1day,orders_at_hub,trend,you_hold,order_open,reprocess_value_per_unit,reprocess_gain_per_unit,melt_yield_pct";
 	const lines = state.rows.map((r) =>
 		[
 			r.typeId,
@@ -3654,12 +4214,12 @@ function exportCsv() {
 			'"' + (r.actionText || "").replace(/"/g, '""') + '"',
 			aboveAvg(r, r.buyPriceForMe) ? 0 : r.buyQtyPlan,
 			aboveAvg(r, r.buyPriceForMe) ? "" : r.buyPriceForMe,
-			belowAvg(r, r.sellPriceForMe) ? 0 : r.sellQtyPlan,
-			belowAvg(r, r.sellPriceForMe) ? "" : r.sellPriceForMe,
+				belowAvg(r, r.sellPriceForMe) || r.bestSell == null ? 0 : r.sellQtyPlan,
+				belowAvg(r, r.sellPriceForMe) || r.bestSell == null ? "" : r.sellPriceForMe,
 			r.bestBuy,
 			aboveAvg(r, r.buyBid) ? "" : r.buyBid,
 			r.bestSell,
-			belowAvg(r, r.sellAsk) ? "" : r.sellAsk,
+			belowAvg(r, r.sellAsk) || r.bestSell == null ? "" : r.sellAsk,
 			fmtPlain(r.profitUnit, 2),
 			fmtPlain(r.margin * 100, 2),
 			fmtPlain(r.volDay, 1),
@@ -3667,8 +4227,11 @@ function exportCsv() {
 			fmtPlain(r.capital, 0),
 			r.competition,
 			r.trend,
-			r.held ? 1 : 0,
-			r.mine ? 1 : 0,
+							r.held ? 1 : 0,
+				r.mine ? 1 : 0,
+				r.reprocess ? fmtPlain(r.reprocess.perUnit, 2) : "",
+								r.reprocess ? fmtPlain(r.heldHubQty > 0 ? r.reprocess.gainHeld : r.reprocess.gainBuy, 2) : "",
+				r.reprocess ? fmtPlain(r.reprocess.yieldPct, 1) : "",
 		].join(","),
 	);
 	const blob = new Blob([[head, ...lines].join("\n")], { type: "text/csv" });
@@ -3734,7 +4297,7 @@ function bind() {
 				`Connected as ${state.charName}.` +
 				(failed.length ? " Some data failed to load." : "");
 			setStatus(
-				`Connected as ${state.charName} — market reloads automatically; all actions are shown, sells first.`,
+				`Connected as ${state.charName} — market reloads automatically; all actions are shown, buy-to-melt first.`,
 				"ok",
 			);
 			toast("Connected as " + state.charName + ". Fees personalised.");
