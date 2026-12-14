@@ -20,6 +20,12 @@ const FEE_RATES = {
 	relistBaseDiscount: 0.5,
 	relistPerLevel: 0.06,
 	relistCap: 0.8,
+	/* Share of the wallet kept back for repricing fees (the relist fee,
+	   plus the escrow top-up to raise a buy price). New trades must not
+	   use this share; a needed reprice still can. The share is capped
+	   at each open order's full reprice cost, summed per order, so a
+	   small wallet can still trade (see repriceReserve). */
+	repriceReserveShare: 0.05,
 	slotsTrade: 4,
 	slotsRetail: 8,
 	slotsWholesale: 16,
@@ -1565,7 +1571,11 @@ function updateSessionUI() {
 					.join(" ")
 			: "(auth only)");
 	$("feePill").textContent =
-		`broker ${fmtPct(f.broker, 2)} · sales tax ${fmtPct(f.salesTax, 2)} · relist −${fmtPct(f.relistDiscount, 0)}`;
+		`broker ${fmtPct(f.broker, 2)} · sales tax ${fmtPct(f.salesTax, 2)} · relist −${fmtPct(f.relistDiscount, 0)}` +
+		(() => {
+			const res = repriceReserve(f, tradingCapital());
+			return res > 0 ? ` · ${fmtIsk(res)} kept for repricing` : "";
+		})();
 	$("feePill").className = "pill";
 	const totalSlots = orderSlots();
 	const openOrders = state.openOrders.length;
@@ -1828,7 +1838,7 @@ function renderListInfo(count) {
 		free == null
 			? ""
 			: ` New buy-to-melt orders win free slots over new sells and buys; ${free} free slot${free === 1 ? "" : "s"} in all.`;
-	t.textContent = `All ${count} item(s) with an action you can do now within your free slots and your wallet. Order: buy-to-melt first, then melt or sell of stock you hold, then best ISK/day. Buys use only the wallet left after buy-to-melt and held stock.${slotText}`;
+	t.textContent = `All ${count} item(s) with an action you can do now within your free slots and your wallet. Order: buy-to-melt first, then melt or sell of stock you hold, then best ISK/day. Buys use only the wallet left after buy-to-melt and held stock, and new trades keep back cash for repricing fees.${slotText}`;
 }
 function prefilterCandidates(byType) {
 	const fees = feesFor(state.hubIsUpwell);
@@ -2557,6 +2567,10 @@ function buildRows(byType, hist) {
 	if (!state.hasAuth || state.docked !== true) return []; // no connected character docked here: no action you can perform
 	const fees = feesFor(state.hubIsUpwell);
 	const capPool = state.hasAuth ? tradingCapital() : 0;
+	// Cash a fresh buy may plan with: the wallet minus the cash kept back
+	// for repricing fees (see repriceReserve). The full wallet still caps
+	// reprice steps inside applyCapitalBudget / buildActions.
+	const tradeCapPool = Math.max(0, capPool - repriceReserve(fees, capPool));
 	const myOpenTypes = new Set(state.openOrders.map((o) => o.type_id));
 	// Held quantities and your open orders grouped once, not rescanned
 	// per candidate type (before: one full scan of your assets and one
@@ -2650,11 +2664,12 @@ function buildRows(byType, hist) {
 			heldParts.mine + heldParts.corpHangar + heldParts.corpDeliveries;
 		const corpDeliveryQty = heldParts.corpDeliveries;
 		// Buy quantity for the flip step: one day's volume, capped at 50 units
-		// (same cap as the Capital column), and capped by what the wallet can pay.
+		// (same cap as the Capital column), and capped by what the wallet can pay
+		// after the repricing reserve is kept back.
 		let buyQtyPlan =
 			volDay > 0 ? Math.max(1, Math.min(50, Math.round(volDay))) : 1;
-		if (capPool > 0 && buyCost > 0)
-			buyQtyPlan = Math.min(buyQtyPlan, Math.floor(capPool / buyCost)); // 0 = cannot afford even 1 unit
+		if (tradeCapPool > 0 && buyCost > 0)
+			buyQtyPlan = Math.min(buyQtyPlan, Math.floor(tradeCapPool / buyCost)); // 0 = cannot afford even 1 unit
 		const sellQtyPlan = heldHubQty > 0 ? heldHubQty : 0; // units here you can sell
 		const row = {
 			typeId: tid,
@@ -2727,8 +2742,8 @@ function buildRows(byType, hist) {
 			const wantByVol = volDay > 0 ? Math.ceil(volDay / b) * b : b;
 			let q = Math.max(row.buyQtyPlan, wantByVol);
 			q = Math.ceil(q / b) * b;
-			if (capPool > 0 && buyCost > 0)
-				q = Math.min(q, Math.floor(capPool / buyCost / b) * b);
+			if (tradeCapPool > 0 && buyCost > 0)
+				q = Math.min(q, Math.floor(tradeCapPool / buyCost / b) * b);
 			row.buyQtyPlan = q; // 0 = cannot afford one full batch
 		}
 		// Buy-to-melt rows rank by the melt gain, not by the (often negative)
@@ -3108,6 +3123,35 @@ function relistFee(fees, totalValue) {
 		totalValue * fees.broker * (1 - fees.relistDiscount),
 	);
 }
+/* Cash kept back for repricing fees. Each open order at this hub may
+   need one reprice: the relist fee on its remaining value, plus, for a
+   buy, the escrow top-up to raise its price by one tick. The top-up is
+   one tick at the order price, the smallest rise that can win the top
+   spot; repricing by more costs more and is the trader's choice in
+   game. The reserve is that sum, capped at repriceReserveShare of the
+   wallet, so a small wallet is not locked out of all trades. Orders
+   at other hubs are not counted: you act only at this hub. */
+function repriceReserve(fees, cap) {
+	const F = fee();
+	const f = fees || feesFor(state.hubIsUpwell);
+	if (!(cap > 0) || !state.hasAuth) return 0;
+	let need = 0;
+	for (const o of state.openOrders) {
+		if (o.location_id !== state.hubId) continue;
+		const value = (o.price || 0) * (o.volume_remain || 0);
+		if (!(value > 0)) continue;
+		need += relistFee(f, value);
+		if (o.is_buy_order) need += tickOf(o.price) * (o.volume_remain || 0);
+	}
+	return need > 0 ? Math.min(need, cap * F.repriceReserveShare) : 0;
+}
+/* Cash a new trade (buy, buy-to-melt, fresh sell) may use: the wallet
+   minus the repricing reserve. Reprice and cancel steps are not new
+   trades and still use the full wallet (see applyCapitalBudget). */
+function tradeCapital() {
+	const cap = tradingCapital();
+	return Math.max(0, cap - repriceReserve(feesFor(state.hubIsUpwell), cap));
+}
 /* Reprocessing works in full batches: portion units at a time (100 for ore and compressed ore, 1 for Batch Compressed, ice and most scrap). A buy-to-melt quantity that is not a full
    batch leaves units you cannot melt. Round down to full batches; if
    the wallet cannot pay for one full batch, give 0 (no step). */
@@ -3217,10 +3261,16 @@ function sellFirstCmp(a, b, ranks) {
    rule as applySlotBudget. A buy or sell that does not fully fit
    shrinks to the units that fit (0 drops the step). A reprice that
    does not fit is dropped. Cancel steps are free and always stay.
+   New trades (buy, buy-to-melt, fresh sell) may not use the cash kept
+   back for repricing fees (see repriceReserve); reprice steps may,
+   so a needed reprice is never starved by a fresh trade.
    The result is kept on the row (_buyQtyCap, _sellQtyCap,
    _unaffordSteps), so the detail view and copy button show the same steps. */
 function applyCapitalBudget(rows) {
-	let remaining = tradingCapital();
+	const fullCap = tradingCapital();
+	const reserve = repriceReserve(null, fullCap);
+	let remaining = fullCap; // full wallet: reprice steps draw on this
+	let tradeRemaining = Math.max(0, fullCap - reserve); // new trades only
 	// Steps built once per row, before any budget field is set. Before,
 	// buildActions ran once per tier per row (5x), again for the rank,
 	// again for actionText and again for the final sweep.
@@ -3250,6 +3300,8 @@ function applyCapitalBudget(rows) {
 	// A held-stock melt is free and always stays. Sale money is NOT
 	// credited early: it reaches the wallet only when the item actually
 	// sells, so a buy is never sized on money you do not have yet.
+	// New trades draw on tradeRemaining (wallet minus the repricing
+	// reserve); reprice steps draw on remaining (the full wallet).
 	for (const tier of [0, 1, 2, 3, 4, 5]) {
 		for (const r of ordered) {
 			const rawSteps = stepsOf.get(r).filter(
@@ -3257,27 +3309,31 @@ function applyCapitalBudget(rows) {
 			);
 			for (const a of rawSteps) {
 				if (a.kind === "buy" || (a.kind === "reprocess" && a.buyToMelt)) {
-					let q = qtyWithinCash(r, "buy", a.qty, a.price, remaining);
+					let q = qtyWithinCash(r, "buy", a.qty, a.price, tradeRemaining);
 					if (a.kind === "reprocess" && a.buyToMelt)
 						q = batchQty(r.reprocess && r.reprocess.portion, q);
 					r._buyQtyCap = q;
 					if (q > 0) {
-						remaining -= actionUpfrontCost(r, {
+						const cost = actionUpfrontCost(r, {
 							kind: "buy",
 							qty: q,
 							price: a.price,
 						});
+						remaining -= cost;
+						tradeRemaining -= cost;
 						if (q !== a.qty) r.buyQtyPlan = q;
 					}
 				} else if (a.kind === "sell") {
-					const q = qtyWithinCash(r, "sell", a.qty, a.price, remaining);
+					const q = qtyWithinCash(r, "sell", a.qty, a.price, tradeRemaining);
 					r._sellQtyCap = q;
 					if (q > 0) {
-						remaining -= actionUpfrontCost(r, {
+						const cost = actionUpfrontCost(r, {
 							kind: "sell",
 							qty: q,
 							price: a.price,
 						});
+						remaining -= cost;
+						tradeRemaining -= cost;
 						if (q !== a.qty) r.sellQtyPlan = q;
 					}
 				} else if (a.kind !== "cancel") {
@@ -3437,6 +3493,7 @@ function buildActions(r) {
 	const sellNeedsSlot = !r.mySellOrders.length;
 	const sellSlotOk = !sellNeedsSlot || slotOk;
 	const cap = tradingCapital();
+	const tradeCap = tradeCapital(); // new buys/sells: wallet minus the repricing reserve
 	const deniedSteps = r._unaffordSteps || null;
 	const payableOk = (a) =>
 		cap > 0 &&
@@ -3519,7 +3576,7 @@ function buildActions(r) {
 			r._buyQtyCap != null
 				? Math.min(r.buyQtyPlan, r._buyQtyCap)
 				: r.buyQtyPlan;
-		qty = qtyWithinCash(r, "buy", qty, r.buyPriceForMe, cap);
+		qty = qtyWithinCash(r, "buy", qty, r.buyPriceForMe, tradeCap);
 		// Reprocessing needs full batches. If melt pays, size the buy to
 		// whole batches only, so no bought unit is left unmeltable.
 		if (r.reprocess && r.reprocess.perUnit - unitCost > 0)
@@ -3581,7 +3638,7 @@ const taxTxt = rp.taxRate > 0 ? ` Reprocessing tax here: ${fmtPct(rp.taxRate, 2)
 			r._sellQtyCap != null
 				? Math.min(r.heldHubQty, r._sellQtyCap)
 				: r.heldHubQty;
-		qty = qtyWithinCash(r, "sell", qty, r.sellPriceForMe, cap);
+		qty = qtyWithinCash(r, "sell", qty, r.sellPriceForMe, tradeCap);
 		if (qty > 0 && netUnit > 0 && !belowAvg(r, r.sellPriceForMe)) {
 			steps.push({
 				kind: "sell",
