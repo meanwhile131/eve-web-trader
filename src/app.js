@@ -819,13 +819,14 @@ async function refreshHistories() {
 		]),
 	];
 	if (!candIds.length) return;
-	// Table from the store at once; the rest loads in the background.
+	// Table from the store at once; the rest loads in the foreground
+	// (awaited), so no second history load runs at the same time as
+	// this one and fights it over the one progress bar.
 	seedHistoryFromStore(state.regionId, candIds);
 	state.rows = buildRows(state.byType, state.histMap);
 	renderTable();
 	$("exportBtn").disabled = !state.rows.length;
-	const seq = ++histBgSeq;
-	fetchMissingHistoryInBackground(state.regionId, candIds, seq);
+	await fetchMissingHistory(state.regionId, candIds);
 }
 async function autoRefreshTick() {
 	if (!autoRefreshWanted) return;
@@ -2084,27 +2085,23 @@ function loadStoredHistory(regionId) {
 	return out;
 }
 let histLoadActive = null;
-let histBgSeq = 0;
-async function fetchHistory(regionId, typeIds, onProgress, bgSeq = 0) {
-	// One history load at a time, whatever the caller. The background
-	// loader and analyze() both call this; before, a background load
-	// kept fetching after a new load started, so the same items were
-	// asked for twice at once. A new call waits for the active one,
-	// then re-checks the cache (the first load fills it, so the wait
-	// usually costs no request). Stale background runs also stop:
-	// they check histBgSeq in the worker loop below.
-	if (bgSeq && histBgSeq !== bgSeq) return new Map();
+async function fetchHistory(regionId, typeIds, onProgress) {
+	// One history load at a time, whatever the caller. Before, two
+	// loads at once asked EVE for the same items twice and both wrote
+	// to the one progress bar, so it flickered between them. A new
+	// call waits for the active one, then re-checks the cache (the
+	// first load fills it, so the wait usually costs no request).
 	while (histLoadActive) await histLoadActive.catch(() => {});
 	let release;
 	histLoadActive = new Promise((res) => (release = res));
 	try {
-		return await fetchHistoryInner(regionId, typeIds, onProgress, bgSeq);
+		return await fetchHistoryInner(regionId, typeIds, onProgress);
 	} finally {
 		histLoadActive = null;
 		release();
 	}
 }
-async function fetchHistoryInner(regionId, typeIds, onProgress, bgSeq = 0) {
+async function fetchHistoryInner(regionId, typeIds, onProgress) {
 	// 12 history requests at a time. Before, 4 at a time capped the
 	// load at roughly 1,000 items a second while each request took a
 	// quarter of a second. The rate-limit guards below still stop the
@@ -2145,9 +2142,6 @@ async function fetchHistoryInner(regionId, typeIds, onProgress, bgSeq = 0) {
 	const queue = todo; // every candidate, best first; the rate-limit guard below stops the fetch if ESI says slow down
 	await mapLimit(queue, CONC, async (tid) => {
 		if (limited) return;
-		// Stop a stale background run at the next item: a newer run owns
-		// the queue now. Foreground runs (no bg seq) never stop here.
-		if (bgSeq && histBgSeq !== bgSeq) return;
 		if (Date.now() < esiLimitedUntil || lowOnTokens()) {
 			limited = true;
 			return;
@@ -2217,7 +2211,7 @@ async function fetchHistoryInner(regionId, typeIds, onProgress, bgSeq = 0) {
 /* History from the browser store, synchronous: no wait. It sets
    histMap for every valid entry and returns how many items it filled
    and how many still need a fetch. Callers render the table from
-   this first, then fetch the rest in the background. */
+   this first, then fetch the rest in the foreground. */
 function seedHistoryFromStore(regionId, typeIds) {
 	const stored = loadStoredHistory(regionId);
 	let filled = 0;
@@ -2236,8 +2230,9 @@ function seedHistoryFromStore(regionId, typeIds) {
 	return { filled, missing: typeIds.length - filled };
 }
 /* Fetch the history still missing, write it into histMap, then rebuild
-   the table. The seq token drops a slow run when a newer run starts. */
-async function fetchMissingHistoryInBackground(regionId, typeIds, seq) {
+   the table. Callers await this in the foreground, so only one
+   history load runs at a time and it alone owns the progress bar. */
+async function fetchMissingHistory(regionId, typeIds) {
 	const missing = typeIds.filter((tid) => !state.histMap.has(tid));
 	if (!missing.length) return;
 	// Progress only: no table rebuild while history loads. Before, each
@@ -2251,11 +2246,10 @@ async function fetchMissingHistoryInBackground(regionId, typeIds, seq) {
 		(done, total) =>
 			progress(
 				0.72 + 0.16 * (total ? done / total : 1),
-				`Market history: ${done}/${total} cached in background…`,
+				`Market history: ${done}/${total}…`,
 			),
-		seq,
 	);
-	if (seq !== histBgSeq || !state.byType) return;
+	if (!state.byType) return;
 	for (const [tid, h] of hist) state.histMap.set(tid, h);
 	state.rows = buildRows(state.byType, state.histMap);
 	renderTable();
@@ -2394,8 +2388,8 @@ async function analyze() {
 		);
 		// Show rows from the browser store at once; fetch only the rest
 		// (fetchHistory re-checks the store, so a hit costs no request).
-		// The await keeps history off the critical path only when the
-		// store filled the table: the rest loads and the table rebuilds.
+		// The missing history then loads in the foreground (awaited),
+		// so it cannot run beside a second load and fight over the bar.
 		const seeded = seedHistoryFromStore(state.regionId, candIds);
 		const hadCachedRows = seeded.filled > 0;
 		if (hadCachedRows) {
@@ -2403,16 +2397,18 @@ async function analyze() {
 			state.rows = buildRows(byType, state.histMap);
 			renderTable();
 			$("exportBtn").disabled = !state.rows.length;
-			progress(0.9, "Building fee-accurate actions…");
-			progress(0.97, "Rendering…");
-			progress(1, `Done: ${state.rows.length} actions at ${state.hubName || state.hubId}.`);
+			// Foreground (awaited): the bar stays on this one load
+			// instead of jumping to Done and back for a background load.
+			await fetchMissingHistory(state.regionId, candIds);
+			progress(
+				1,
+				`Done: ${state.rows.length} actions at ${state.hubName || state.hubId}.`,
+			);
 			const doneSeq = progSeq;
 			setTimeout(() => {
 				if (progSeq === doneSeq) progress(null);
 			}, 1200);
 			scheduleAutoRefresh();
-			const seq = ++histBgSeq;
-			fetchMissingHistoryInBackground(state.regionId, candIds, seq);
 			return;
 		}
 		const hist = await fetchHistory(state.regionId, candIds, (done, total) =>
@@ -2473,8 +2469,8 @@ async function analyze() {
 	}
 }
 /* Rebuild the table from already-loaded market data, with no
-   re-download. History still missing is fetched in the background
-   and the table rebuilds when it arrives. */
+   re-download. History still missing is fetched next, in the
+   foreground, and the table rebuilds when it arrives. */
 let analyzeTimer = 0;
 async function applyFilters() {
 	if (!state.byType) {
@@ -2492,13 +2488,12 @@ async function applyFilters() {
 	$("exportBtn").disabled = !state.rows.length;
 	if (state.hasAuth) updateSessionUI();
 	if (state.analyzing) return;
-	const seq = ++histBgSeq;
 	const wanted = new Set([
 		...prefilterCandidates(state.byType),
 		...heldTypeIds(state.byType),
 	]);
 	if ([...wanted].some((tid) => !state.histMap.has(tid)))
-		fetchMissingHistoryInBackground(state.regionId, [...wanted], seq);
+		await fetchMissingHistory(state.regionId, [...wanted]);
 }
 function scheduleAnalyze() {
 	clearTimeout(analyzeTimer);
