@@ -602,6 +602,9 @@ dialog::backdrop {
 .actstep.sell {
 	border-left-color: var(--accent2);
 }
+.actstep.mat {
+	margin-left: 14px;
+}
 .actstep.reprocess {
 	border-left-color: var(--gold);
 }
@@ -634,8 +637,15 @@ div.actstep.wait:hover {
 .actverb.buy {
 	color: var(--ok);
 }
+.actverb.buy.instant,
+.actverb.reprocess.instant {
+	color: var(--accent);
+}
 .actverb.sell {
 	color: var(--accent2);
+}
+.actverb.sell.instant {
+	color: var(--accent);
 }
 .actverb.reprocess {
 	color: var(--gold);

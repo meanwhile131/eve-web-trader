@@ -349,75 +349,6 @@ function freeOrderSlots() {
 	const total = orderSlots();
 	return total == null ? null : Math.max(0, total - state.openOrders.length);
 }
-/* Slots the plan may use for new orders: slots free now, plus one per
-   open buy order at this hub that this plan cancels for real (the
-   same test buildActions uses: it loses on a sell as-is and on a
-   melt). A cancel frees its slot in the game at once, so a new
-   order later in the same plan may use it, after you cancel first.
-   A WAIT cancel frees none: the game still refuses it. The pill and
-   the list text keep the plain free count; only the plan uses this
-   larger count. Cached per market load and order list: buildActions
-   runs many times per load and both references change on a reload. */
-let _freesCache = { byType: null, openOrders: null, value: null };
-function slotsAfterCancels() {
-	const total = orderSlots();
-	if (total == null) return null;
-	const freeNow = Math.max(0, total - state.openOrders.length);
-	if (!state.hasAuth || !state.openOrders.length) return freeNow;
-	if (
-		_freesCache.byType === state.byType &&
-		_freesCache.openOrders === state.openOrders
-	)
-		return _freesCache.value;
-	const fees = feesFor(state.hubIsUpwell);
-	const matCache = new Map();
-	const mySellByType = new Map();
-	for (const o of state.openOrders) {
-		if (o.location_id !== state.hubId || o.is_buy_order) continue;
-		let g = mySellByType.get(o.type_id);
-		if (!g) mySellByType.set(o.type_id, (g = []));
-		g.push(o);
-	}
-	let frees = 0;
-	for (const o of state.openOrders) {
-		if (!o.is_buy_order || o.location_id !== state.hubId) continue;
-		const book = state.byType && state.byType.get(o.type_id);
-		if (!book) continue;
-		if (operationWaitMs(o)) continue; // WAIT cancel: frees nothing yet
-		const buyCost = o.price * (1 + fees.broker);
-		const mySells = mySellByType.get(o.type_id) || [];
-		const mySellIds = new Set(mySells.map((s) => s.order_id));
-		const bestSell = bestOf(book.sells, false);
-		const bestSellExMe = bestOf(
-			book.sells.filter((s) => !mySellIds.has(s.order_id)),
-			false,
-		);
-		const sellTargetExMe = bestSellExMe != null ? undercut(bestSellExMe) : null;
-		const myLowSell = mySells.length
-			? Math.min(...mySells.map((s) => s.price))
-			: null;
-		const bestBuy = bestOf(book.buys, true);
-		const sellAsk =
-			bestSell == null ? overbid(bestBuy ?? o.price) : undercut(bestSell);
-		const sellPriceForMe =
-			myLowSell == null
-				? (sellTargetExMe ?? sellAsk)
-				: sellTargetExMe == null
-					? myLowSell
-					: Math.min(myLowSell, sellTargetExMe);
-		const net = sellPriceForMe * (1 - fees.salesTax - fees.broker) - buyCost;
-		const melt = reprocessValue(
-			{ typeId: o.type_id, fees },
-			state.byType,
-			matCache,
-		);
-		const meltNet = melt && melt.portion === 1 ? melt.perUnit - buyCost : null;
-		if ((net < 0 && !(meltNet != null && meltNet > 0)) || isDeadBuyOrder(o)) frees++; // same tests as the cancel steps
-	}
-	const value = Math.min(total, freeNow + frees);
-	_freesCache = { byType: state.byType, openOrders: state.openOrders, value };
-	return value;
-}
 /* CCP price tick: the grid keeps at most 4 significant figures (e.g. at
    ~1,000,000 ISK the tick is 1,000 ISK, but just below it is 100 ISK,
    so 999,900 is one tick under 1,000,000). Minimum tick is 0.01 ISK. */
@@ -1963,11 +1894,40 @@ function histStats(h) {
    average, last 90 days). One odd sell order (Strange Matter Component
    Z-167: a single 1,000,000,000 ISK sell vs a 100,000 ISK buy and
    ~50,000 ISK trades) would present as a ~900M ISK/unit profit, so the
-   row gets a "wide spread" badge instead of being cut. */
+   row gets a "wide spread" badge instead of being cut. A junk sell
+   stays junk even with no trade history to check it against, and even
+   when a skimpy buy is what makes the spread wide (Vargur Yoiul Star
+   SKIN: a 299M sell order over a tiny buy — nobody buys at 299M). */
+/* A junk sell order is not a sell price. A sell price more than 3x the
+   price that actually traded pay (the 90-day median daily average)
+   is an odd order nobody will pay, whatever the spread to the buy
+   side (Vargur Yoiul Star SKIN: one 299M sell order, no trades at
+   that price). With no traded price to check, only the spread is
+   checked. With a traded price, the sell order must sit near it.
+   A junk buy is the mirror case: a buy far below the traded price
+   is a junk order no seller will fill (see buyFarBelowAvg). */
+function sellPriceIsJunk(bestSell, buyBid, refMedian) {
+	if (!(bestSell > 0)) return false;
+	if (refMedian > 0)
+		return bestSell > 3 * refMedian;
+	return buyBid > 0 && bestSell > 3 * buyBid;
+}
+/* Mirror case: a best buy far below the traded price is a junk buy
+   order no seller will fill, so it is not a price you can sell
+   instantly for. With no traded price to check, only the spread to
+   the sell side is checked. */
+function buyPriceIsJunk(bestBuy, sellAsk, refMedian) {
+	if (!(bestBuy > 0)) return false;
+	if (refMedian > 0)
+		return bestBuy < refMedian / 3;
+	return sellAsk > 0 && bestBuy < sellAsk / 3;
+}
 function isExtremeSpread(buyBid, sellAsk, refMedian) {
 	if (!(buyBid > 0) || !(sellAsk > 0)) return false;
 	if (sellAsk / buyBid <= 3) return false;
-	if (refMedian && sellAsk <= 3 * refMedian && buyBid >= refMedian / 3)
+	if (!refMedian)
+		return true; // no traded price to trust: a >3x spread is not usable
+	if (sellAsk <= 3 * refMedian && buyBid >= refMedian / 3)
 		return false;
 	return true;
 }
@@ -1975,9 +1935,10 @@ function isExtremeSpread(buyBid, sellAsk, refMedian) {
    with an action you can do now is listed, buy-to-melt first, then melt
    or sell of stock you hold, which frees capital, then best ISK/day (the
    default sort) — except for your free order slots: only as many new
-   orders are suggested as you have free slots, and a buy-to-melt wins
-   a slot over melt/sell of held stock and over a fresh buy (see
-   applySlotBudget). A held-stock melt needs no slot. Reprice and cancel
+   orders are suggested as you have free slots, and a placed buy wins
+   a slot over a new sell of held stock (see applySlotBudget). An
+   instant buy-to-melt fulfills an existing sell order, so it needs no
+   slot. A held-stock melt needs no slot. Reprice and cancel
    steps need no new slot, so they are always shown. */
 function renderListInfo(count) {
 	const t = $("autoFilterText");
@@ -1987,14 +1948,11 @@ function renderListInfo(count) {
 		return;
 	}
 	const free = freeOrderSlots();
-	const afterCancel = slotsAfterCancels();
 	const slotText =
 		free == null
 			? ""
-			: afterCancel > free
-				? ` New buy-to-melt orders win free slots over new sells and buys; ${free} free slot${free === 1 ? "" : "s"} now, and ${afterCancel} after you cancel the buy orders the plan tells you to cancel. Cancel those first, then place the new orders.`
-				: ` New buy-to-melt orders win free slots over new sells and buys; ${free} free slot${free === 1 ? "" : "s"} in all.`;
-	t.textContent = `All ${count} item(s) with an action you can do now within your free slots and your wallet. Order: buy-to-melt first, then melt or sell of stock you hold, then best ISK/day. Buys use only the wallet left after buy-to-melt and held stock, and new trades keep back cash for repricing fees.${slotText}`;
+			: ` New placed buys win free slots over new sells; ${free} free slot${free === 1 ? "" : "s"} now. The plan grants placed orders only within the slots free now, so cancel first does not add a slot to this plan. Instant buy-to-melt needs no slot.`;
+	t.textContent = `All ${count} item(s) with an action you can do now within your free slots (instant buy-to-melt needs none) and your wallet. Order: buy-to-melt first, then melt or sell of stock you hold, then best ISK/day. Placed buys use only the wallet left after buy-to-melt and held stock, and new placed trades keep back cash for repricing fees.${slotText}`;
 }
 function prefilterCandidates(byType) {
 	const fees = feesFor(state.hubIsUpwell);
@@ -2008,8 +1966,8 @@ function prefilterCandidates(byType) {
 	for (const [tid, book] of byType) {
 		const bestBuy = bestOf(book.buys, true),
 			bestSell = bestOf(book.sells, false);
-		if (bestBuy == null) continue;
-		const buyBid = overbid(bestBuy);
+		if (bestBuy == null && bestSell == null) continue;
+		const buyBid = bestBuy == null ? (bestSell ?? 0) : overbid(bestBuy);
 		const sellAsk = bestSell == null ? buyBid : undercut(bestSell);
 		const buyCost = buyBid * (1 + fees.broker);
 		const profitUnit =
@@ -2877,8 +2835,9 @@ function hasBadVolumeForBuy(r) {
    before your orders loaded (or shown again without a rebuild) has an
    empty myBuyOrders, and its fresh-buy step then asked you to buy an
    item you had already ordered (Compressed Flawed Kangite). Any open
-   buy order for the item, at this hub or not, blocks a fresh buy and
-   a buy-to-melt; reprice and cancel steps for your own orders stay. */
+   buy order for the item, at this hub or not, blocks a fresh placed
+   buy; an instant buy-to-melt fills now at the lowest sell order, so it
+   is not blocked, but reprice and cancel steps for your own orders stay. */
 function hasOpenBuyOrder(r) {
 	if (r.myBuyOrders && r.myBuyOrders.length) return true;
 	if (!state.hasAuth || !state.openOrders) return false;
@@ -2901,7 +2860,10 @@ function expectedUnitsPerDay(r) {
 	// sales once it clears and on later days; take a quarter share of
 	// a day so a long queue lowers, but does not erase, the estimate.
 	const share = ahead > 0 ? Math.max(afterQueue, steady * 0.25) : steady;
-	return planQty > 0 ? Math.min(share, planQty) : share;
+	// An instant sell fills the buy orders at the best price now: only
+	// the volume resting there can go at that price, so cap the units.
+	const cap = r.instantSellCap != null ? r.instantSellCap : Infinity;
+	return planQty > 0 ? Math.min(share, planQty, cap) : Math.min(share, cap);
 }
 function buildRows(byType, hist) {
 	if (!state.hasAuth || state.docked !== true) return []; // no connected character docked here: no action you can perform
@@ -2931,15 +2893,11 @@ function buildRows(byType, hist) {
 		const name = state.names.get(tid) || "Type " + tid;
 		const bestBuy = bestOf(book.buys, true);
 		const bestSell = bestOf(book.sells, false);
-		if (bestBuy == null) continue;
-		const buyBid = overbid(bestBuy); // beat the top buy by a tick
-		const sellAsk = bestSell == null ? buyBid : undercut(bestSell); // beat the lowest sell by a tick; no sell order: keep only for the melt comparison, never as a real sell price
+		if (bestBuy == null && bestSell == null) continue;
+		const buyBid = bestBuy == null ? (bestSell ?? 0) : overbid(bestBuy); // beat the top buy by a tick; no buy order: fall back to lowest sell so a buy-to-melt row can still form
+		const sellAskRaw = bestSell == null ? null : undercut(bestSell); // beat the lowest sell by a tick; no sell order: null (no known sell price)
 		// Round-trip economics for 1 unit: buy at buyBid (pay broker on buy order), sell at sellAsk (sales tax + broker on sell order? broker is paid on order creation)
 		const buyCost = buyBid * (1 + fees.broker);
-		const sellNet =
-			bestSell == null ? null : sellAsk * (1 - fees.salesTax - fees.broker);
-		const profitUnit = sellNet == null ? -Infinity : sellNet - buyCost;
-		const margin = buyBid > 0 ? profitUnit / buyCost : 0;
 		const h = hist.get(tid);
 		// h is either raw ESI rows (fresh fetch) or a stored stats entry.
 		// Stored entries carry the numbers; raw rows compute them here.
@@ -2959,6 +2917,17 @@ function buildRows(byType, hist) {
 				.map((x) => [x.date, x.average, x.volume]);
 		}
 		const volDay = hs.volDay;
+		// A junk sell order is not a sell price: a best sell over 3x the
+		// traded price (or 3x the buy bid when there is no history) is
+		// an odd order nobody will pay, so the row keeps the order in
+		// its book but the tool plans no sale at that price.
+		const junkSell = sellPriceIsJunk(bestSell, buyBid, hs.refMedian);
+		const junkBuy = buyPriceIsJunk(bestBuy, sellAskRaw, hs.refMedian);
+		const sellAsk = junkSell ? null : sellAskRaw;
+		const sellNet =
+			sellAsk == null ? null : sellAsk * (1 - fees.salesTax - fees.broker);
+		const profitUnit = sellNet == null ? -Infinity : sellNet - buyCost;
+		const margin = buyBid > 0 ? profitUnit / buyCost : 0;
 		// Saved entries from before this change have no steady numbers:
 		// fall back to the mean volume, so old rows still rank sanely.
 		// Unknown steady numbers count as bad volume, never as good:
@@ -2972,7 +2941,9 @@ function buildRows(byType, hist) {
 				? hs.avgDay
 				: bestSell == null
 					? buyBid
-					: (bestBuy + bestSell) / 2;
+					: bestBuy == null
+						? bestSell
+						: (bestBuy + bestSell) / 2;
 		const competition = book.buys.length + book.sells.length;
 		const mine = myOpenTypes.has(tid);
 		const held = state.hasAuth && state.myTypes.has(tid);
@@ -2992,7 +2963,55 @@ function buildRows(byType, hist) {
 			false,
 		);
 		const buyTargetExMe = bestBuyExMe != null ? overbid(bestBuyExMe) : null;
-		const sellTargetExMe = bestSellExMe != null ? undercut(bestSellExMe) : null;
+		// Junk competitor sell target: a best competitor sell over 3x
+		// the traded price is not a price to undercut. A junk sell
+		// target would make the tool price your own sell at 299M.
+		const competitorSellJunk = sellPriceIsJunk(bestSellExMe, buyBid, hs.refMedian);
+		// Junk instant sell: the best competitor buy is not a price you
+		// can sell instantly for when it is a junk buy (see
+		// buyPriceIsJunk). Walk competitor buys best price first and
+		// take the first non-junk price, so one junk buy at the top does
+		// not hide a real buy order below it. Your own open buy orders
+		// do not count: the game fills your order, it does not pay you a
+		// second time.
+		const competitorBuyJunk = buyPriceIsJunk(bestBuyExMe, sellAskRaw, hs.refMedian);
+		const instantSell = (() => {
+			const byPrice = new Map();
+			for (const o of book.buys) {
+				if (myBuyIds.has(o.order_id)) continue;
+				const p = o.price;
+				if (!(p > 0) || !(o.volume_remain > 0)) continue;
+				byPrice.set(p, (byPrice.get(p) || 0) + (o.volume_remain || 0));
+			}
+			for (const p of [...byPrice.keys()].sort((a, b) => b - a)) {
+				if (buyPriceIsJunk(p, sellAskRaw, hs.refMedian)) continue;
+				return { price: p, depth: byPrice.get(p) || 0 };
+			}
+			return { price: null, depth: 0 };
+		})();
+		const instantSellPrice = instantSell.price; // best usable competitor buy: price of an instant sell; null = no usable buy order to take
+		const instantSellDepth = instantSell.depth;
+		// Instant buy ladder: competitor sell orders, cheapest first,
+		// grouped by price. Each ladder step is one price you can buy at
+		// now. A junk price (sellPriceIsJunk) is dropped: nobody sells
+		// at that price. Your own sell orders are dropped: you cannot
+		// buy from yourself. A junk price at the top is skipped, so the
+		// next sane price still shows. INSTABUY walks this list and
+		// stops when the next price no longer pays (see instantBuyLadder).
+		const instantBuyLadderList = (() => {
+			const byPrice = new Map();
+			for (const o of book.sells) {
+				if (mySellIds.has(o.order_id)) continue;
+				const p = o.price;
+				if (!(p > 0) || !(o.volume_remain > 0)) continue;
+				if (sellPriceIsJunk(p, buyBid, hs.refMedian)) continue;
+				byPrice.set(p, (byPrice.get(p) || 0) + (o.volume_remain || 0));
+			}
+			return [...byPrice.entries()]
+				.map(([price, qty]) => ({ price, qty }))
+				.sort((a, b) => a.price - b.price);
+		})();
+		const sellTargetExMe = competitorSellJunk || bestSellExMe == null ? null : undercut(bestSellExMe);
 		const myTopBuy = myBuyOrders.length
 			? Math.max(...myBuyOrders.map((o) => o.price))
 			: null;
@@ -3006,11 +3025,11 @@ function buildRows(byType, hist) {
 					? myTopBuy
 					: Math.max(myTopBuy, buyTargetExMe);
 		const sellPriceForMe =
-			myLowSell == null
-				? (sellTargetExMe ?? sellAsk)
-				: sellTargetExMe == null
+			myLowSell != null
+				? sellTargetExMe == null
 					? myLowSell
-					: Math.min(myLowSell, sellTargetExMe);
+					: Math.min(myLowSell, sellTargetExMe)
+				: sellTargetExMe; // null when no sell order exists, or the only sell order is junk: no known sell price
 		const heldParts = state.hasAuth
 			? heldIndex.get(tid) || { mine: 0, corpHangar: 0, corpDeliveries: 0 }
 			: { mine: 0, corpHangar: 0, corpDeliveries: 0 };
@@ -3066,6 +3085,13 @@ function buildRows(byType, hist) {
 			corpDeliveryQty,
 			buyPriceForMe,
 			sellPriceForMe,
+			sellKnown: myLowSell != null || (!junkSell && bestSell != null),
+			junkSell: junkSell || competitorSellJunk,
+			junkBuy: junkBuy || competitorBuyJunk,
+			instantSellPrice,
+			instantSellDepth,
+			instantBuyLadderList,
+			instantBuyPrice: instantBuyLadderList.length ? instantBuyLadderList[0].price : null, // lowest usable competitor sell: price of an instant buy (fulfilling that order); null = no usable sell order to take
 			buyTargetExMe,
 			sellTargetExMe,
 			buyQtyPlan,
@@ -3077,22 +3103,61 @@ function buildRows(byType, hist) {
 			reprocess: null, // filled below when melting beats selling/buying
 			actionText: "", // filled just below, once the row exists
 		};
+		// Average unit cost of an instant buy for up to qty units: walk
+		// the instant buy ladder (cheapest sell orders first) with the
+		// same price guards as the action step. Null when no unit pays.
+		const instantBuyAvg = (perUnit, qty) => {
+			const lad = instantBuyLadder(row, perUnit, tradeCapPool, Math.max(1, qty || 1), {
+				maxPrice: row.avgDay != null ? row.avgDay : undefined,
+				minPrice: row.avgDay != null ? row.avgDay / 3 : undefined,
+			});
+			return lad ? lad.avgPrice : null;
+		};
 		// Reprocessing question, settled once per row: melted value
-		// (materials after your sell fees) against sell-as-is net for
+		// (materials sold instantly to existing buy orders, after sales
+		// tax) against sell-as-is net for
 		// stock you hold, and against the buy cost for a fresh buy.
 		// buildActions shows both choices for held stock: sell as-is, or
-		// reprocess. gainHeld uses the real sell net when a sell exists;
-		// with no sell order it falls back to the buy cost, so buy-to-melt
-		// is still judged on its own merit.
+		// reprocess. The held comparison below uses the better of a
+		// placed sell and an instant sell, so buy-to-melt is still
+		// judged on its own merit.
 		const rv = reprocessValue(row, byType, matNetCache);
 		if (rv && rv.perUnit > 0) {
-			const heldBase = sellNet == null ? buyCost : sellNet;
+			// Instant buy cost: walk the sell ladder cheapest first (no
+			// broker fee and no slot: fulfilling a sell order creates
+			// none). Junk sell orders are skipped by the ladder, so one
+			// odd sell does not hide the melt.
+			const instantBuyCost = instantBuyAvg(rv.perUnit, row.buyQtyPlan);
+			// Held stock: a placed sell pays its ask after sales tax and
+			// the broker fee. An instant sell to the best buy pays that
+			// buy after sales tax only (no broker fee, no slot). The
+			// held comparison uses the better of the two nets; whichever
+			// one the tool picks, buildActions shows that one only.
+			const heldBase =
+				sellNet == null && instantSellPrice == null
+					? buyCost
+					: Math.max(
+							sellNet == null ? -Infinity : sellNet,
+							instantSellPrice == null
+								? -Infinity
+								: instantSellPrice * (1 - fees.salesTax),
+						);
+			// Buy-to-melt gain uses the better buy: instant at the lowest
+			// sell (top price only here, no fee) or placed at buyCost (bid
+			// plus broker fee). Ties go to placed, as everywhere else.
+			const placedMeltGain = rv.perUnit - buyCost;
+			const instMeltGainRow = instantBuyCost == null ? null : rv.perUnit - instantBuyCost;
+			const bestMeltGain =
+				instMeltGainRow != null && instMeltGainRow > placedMeltGain ? instMeltGainRow : placedMeltGain;
 			row.reprocess = {
 				...rv,
-				netPerUnit: sellNet == null ? null : sellNet, // sell this unit as-is, after fees; null = no sell order here
+				netPerUnit: heldBase, // best sell net for held stock (placed sell or instant sell, whichever pays more); falls back to buy cost when neither exists
 				gainHeld: rv.perUnit - heldBase,
-				gainBuy: rv.perUnit - buyCost,
+				gainBuy: bestMeltGain,
+				placedGainBuy: placedMeltGain,
+				bestMeltInstant: instMeltGainRow != null && instMeltGainRow > placedMeltGain,
 				buyCost,
+				instantBuyCost,
 			};
 		}
 		// Buy-to-melt buys whole batches only. The plain buy cap (50 units)
@@ -3104,24 +3169,104 @@ function buildRows(byType, hist) {
 			const wantByVol = volDay > 0 ? Math.ceil(volDay / b) * b : b;
 			let q = Math.max(row.buyQtyPlan, wantByVol);
 			q = Math.ceil(q / b) * b;
-			if (tradeCapPool > 0 && buyCost > 0)
-				q = Math.min(q, Math.floor(tradeCapPool / buyCost / b) * b);
+			const meltUnitCost = row.reprocess.bestMeltInstant ? (row.reprocess.instantBuyCost ?? buyCost) : buyCost;
+			if (tradeCapPool > 0 && meltUnitCost > 0)
+				q = Math.min(q, Math.floor(tradeCapPool / meltUnitCost / b) * b);
 			row.buyQtyPlan = q; // 0 = cannot afford one full batch
+		}
+		// The depth cap in reprocessValue depends on the planned quantity,
+		// which was just resized for whole batches. Recompute once with
+		// the new quantity so gain and rank use the capped value.
+		if (row.reprocess && row.reprocess.gainBuy > 0 && row.buyQtyPlan > 0) {
+			const rv2 = reprocessValue(row, byType, new Map(matNetCache));
+			if (rv2 && rv2.perUnit > 0) {
+				const instantBuyCost2 = instantBuyAvg(rv2.perUnit, row.buyQtyPlan);
+				const placedMeltGain2 = rv2.perUnit - buyCost;
+				const instMeltGainRow2 = instantBuyCost2 == null ? null : rv2.perUnit - instantBuyCost2;
+				row.reprocess = {
+					...rv2,
+					netPerUnit: row.reprocess.netPerUnit,
+					gainHeld: rv2.perUnit - row.reprocess.netPerUnit,
+					gainBuy: instMeltGainRow2 != null && instMeltGainRow2 > placedMeltGain2 ? instMeltGainRow2 : placedMeltGain2,
+					placedGainBuy: placedMeltGain2,
+					bestMeltInstant: instMeltGainRow2 != null && instMeltGainRow2 > placedMeltGain2,
+					buyCost,
+					instantBuyCost: instantBuyCost2,
+				};
+			}
 		}
 		// Buy-to-melt rows rank by the melt gain, not by the (often negative)
 		// sell-as-is flip, so they sort and size like other paying buys.
-		if (row.reprocess && row.reprocess.gainBuy > profitUnit) {
+		if (row.reprocess && row.reprocess.gainBuy != null && row.reprocess.gainBuy > profitUnit) {
 			row.profitUnit = row.reprocess.gainBuy;
-			row.margin = buyCost > 0 ? row.reprocess.gainBuy / buyCost : 0;
+			const meltUnitCost = row.reprocess.bestMeltInstant ? (row.reprocess.instantBuyCost ?? buyCost) : buyCost;
+			row.margin = meltUnitCost > 0 ? row.reprocess.gainBuy / meltUnitCost : 0;
+		}
+		// Placed buy + best sell side. An instant sell (to the best buy)
+		// can pay more than a placed sell, so it counts. An instant buy
+		// (at the lowest sell) cannot be part of a plain flip: you
+		// would pay that sell price and then sell one tick below it.
+		// Instant buy only pays for a melt, where the melt value is a
+		// different number. Ties go to the placed side.
+		const placedBuyUnitCost = buyBid * (1 + fees.broker);
+		const placedSellNetUnit = sellNet; // null when no usable placed sell price
+		const instSellNetUnitRow =
+			instantSellPrice == null ? null : instantSellPrice * (1 - fees.salesTax);
+		const bestSellNetUnit =
+			placedSellNetUnit == null && instSellNetUnitRow == null
+				? null
+				: Math.max(
+						placedSellNetUnit == null ? -Infinity : placedSellNetUnit,
+						instSellNetUnitRow == null ? -Infinity : instSellNetUnitRow,
+					);
+		let instantSellCap = null;
+		if (bestSellNetUnit != null && !heldHubQty) {
+			const bestFlip = bestSellNetUnit - placedBuyUnitCost;
+			if (bestFlip > row.profitUnit) {
+				row.profitUnit = bestFlip;
+				row.margin = placedBuyUnitCost > 0 ? bestFlip / placedBuyUnitCost : 0;
+				// When the best sell plan is an instant sell to the best
+				// buy, only the buy volume resting there can go at that
+				// price: cap the daily units so a thin buy order cannot
+				// rank as a big daily profit.
+				const instantSellWinsRow =
+					instSellNetUnitRow != null &&
+					(placedSellNetUnit == null || instSellNetUnitRow >= placedSellNetUnit);
+				if (instantSellWinsRow) instantSellCap = instantSellDepth;
+			}
 		}
 		// --- Expected daily profit, steady volume, and time to sell ---
-		// Buys queue behind competitor volume at better or equal prices;
-		// sells queue behind competitor volume at lower or equal prices.
-		// Use the side that matches the planned action.
+		// A placed order waits behind the queue at its price. An instant
+		// order fills now, so it has no queue. The row takes the better
+		// plan for its side: for a flip, the better of placed and instant
+		// on each side; for held stock, the better sell (see heldBase).
+		// With no sell order and no instant sell there is no sell queue
+		// (0 = nothing ahead).
 		const heldPlan = heldHubQty > 0;
-		row.queueAhead = heldPlan
-			? queueAheadOf(book.sells, false, sellPriceForMe, mySellIds)
-			: queueAheadOf(book.buys, true, buyPriceForMe, myBuyIds);
+		const instSellNetUnitHeld =
+			instantSellPrice == null
+				? null
+				: instantSellPrice * (1 - fees.salesTax);
+		const placedSellNetUnitHeld = sellNet; // null when no usable placed sell price
+		const heldInstantWins =
+			heldPlan &&
+			instSellNetUnitHeld != null &&
+			(placedSellNetUnitHeld == null || instSellNetUnitHeld >= placedSellNetUnitHeld);
+		row.instantSellCap = heldInstantWins ? instantSellDepth : instantSellCap;
+		// Fresh buy whose best plan is an instant melt fills now too:
+		// no buy queue. The placed flip still waits in queue.
+		const freshInstantMeltWins =
+			!heldPlan &&
+			row.reprocess &&
+			row.reprocess.bestMeltInstant &&
+			row.reprocess.gainBuy > 0;
+		row.queueAhead = heldInstantWins || freshInstantMeltWins
+			? 0 // instant sell: fills now, no queue
+			: heldPlan && sellPriceForMe != null
+				? queueAheadOf(book.sells, false, sellPriceForMe, mySellIds)
+				: heldPlan
+					? 0
+					: queueAheadOf(book.buys, true, buyPriceForMe, myBuyIds);
 		row.expectedUnitsDay = expectedUnitsPerDay(row);
 		row.iskPerDay = row.profitUnit * row.expectedUnitsDay;
 		// Steady-volume preference: scale expected profit by the score
@@ -3146,13 +3291,15 @@ function buildRows(byType, hist) {
 		// for this. A sell reprice costs the relist fee on the sell
 		// value; use the broker rate net of the relist discount.
 		const relistPerUnit =
-			Math.max(0, sellAsk) * fees.broker * (1 - fees.relistDiscount);
+			sellAsk == null
+				? 0
+				: Math.max(0, sellAsk) * fees.broker * (1 - fees.relistDiscount);
 		row.profitAfterReprice = row.profitUnit - relistPerUnit;
 		row.thinProfit =
 			row.profitUnit > 0 && row.profitAfterReprice <= 0;
 		const rowSteps = buildActions(row);
 		row.actionText = rowSteps.map((a) => `${a.text}`).join(" Then: ");
-		row.wideSpread = isExtremeSpread(buyBid, sellAsk, hs.refMedian); // flagged, not hidden
+		row.wideSpread = junkSell || isExtremeSpread(buyBid, sellAsk, hs.refMedian); // flagged, not hidden
 		// No margin floor, no spread cut, no capital-per-item cut: a row is
 		// dropped only when buildActions() finds no step you can do now for
 		// it (a buy must pay after your fees and be affordable for 1 unit,
@@ -3160,7 +3307,7 @@ function buildRows(byType, hist) {
 		if (!rowSteps.length) continue; // only actions you can actually perform now
 		rows.push(row);
 	}
-	applySlotBudget(rows); // new orders only up to your free slots, buy-to-melt first
+	applySlotBudget(rows); // new placed orders only up to your free slots, placed buys first
 	applyCapitalBudget(rows); // steps only up to your wallet balance, buy-to-melt then held stock then buys
 	// Default order is buy-to-melt first, then melt or sell of stock you
 	// hold, then best ISK/day: the user can still re-sort by any column.
@@ -3217,9 +3364,10 @@ function daysOld(iso) {
    points). Material quantities in SDE typeMaterials are per
    portionSize units (100 for ore and compressed ore, 1 for Batch Compressed and for ice), so
    per inventory unit = quantity / portionSize. Materials are valued
-   at the hub's lowest sell price minus your sales tax and broker
-   fee. If any material has no sell price at this hub we give up:
-   a half-known value could suggest a loss.
+   at an instant sale: the hub's highest buy price minus your sales
+   tax (no broker fee, because fulfilling an existing buy order is
+   not a new order). If any material has no buy order at this hub we
+   give up: a half-known value could suggest a loss.
    NPC stations also charge a reprocessing tax: an ISK cost, not lost
    materials. It is a percent of the value of the materials you get
    back, priced at CCP's adjusted price (ESI /markets/prices/), not
@@ -3298,14 +3446,14 @@ async function loadReprocessing(byType) {
 		}
 		const fees0 = feesFor(state.hubIsUpwell);
 		const feeFactor = 1 - fees0.salesTax - fees0.broker;
+		const matFactor = 1 - fees0.salesTax; // instant sale of materials: sales tax only, no broker fee
 		const matNet = new Map();
 		const matSrcOk = (tid) => {
 			let net = matNet.get(tid);
 			if (net === undefined) {
 				net = null;
-				const book = byType.get(tid);
-				const best = book ? bestOf(book.sells, false) : null;
-				if (best != null && best > 0) net = undercut(best) * feeFactor;
+				const sale = materialInstantBook(byType, tid);
+				if (sale.price != null && sale.price > 0) net = sale.price * matFactor;
 				matNet.set(tid, net);
 			}
 			return net;
@@ -3342,13 +3490,26 @@ async function loadReprocessing(byType) {
 				0,
 				perUnit - reprocessTaxPerUnit({ materials: mats, portion }, y, perUnit),
 			);
+						const bs = bestOf(book.sells, false);
 			const bb = bestOf(book.buys, true);
-			if (bb == null) continue;
-			const bs = bestOf(book.sells, false);
-			const buyCost = overbid(bb) * (1 + fees0.broker);
-			const sellNet = bs == null ? null : undercut(bs) * feeFactor;
-			if (perUnit > buyCost || (sellNet != null && perUnit > sellNet))
-				wanted.add(tid);
+			if (bs == null && bb == null) continue;
+			// Either melt buy may win: instant at the lowest sell order
+			// (no fee), or placed at one tick above the best buy plus
+			// the broker fee. Held types are already in wanted.
+			const instCost = bs != null && bs > 0 ? bs : null;
+			const placedCost =
+				bb != null && bb > 0 ? overbid(bb) * (1 + fees0.broker) : null;
+			const bestCost =
+				instCost != null && placedCost != null
+					? Math.min(instCost, placedCost)
+					: instCost != null
+						? instCost
+						: placedCost;
+			const sellNet = bs != null ? undercut(bs) * feeFactor : null;
+			if (
+				(bestCost != null && perUnit > bestCost) ||
+				(sellNet != null && perUnit > sellNet)
+			) wanted.add(tid);
 		}
 		const info = new Map();
 		const matIds = new Set();
@@ -3380,25 +3541,37 @@ async function loadReprocessing(byType) {
 /* Buy-to-melt screen and history: a type with no sell order here can still
    pay when the melted materials beat the buy cost. Held stock needs no such
    test. Unknown material prices mean no candidate here; reprocessValue
-   re-checks exactly per row in buildRows. */
+   re-checks exactly per row in buildRows.
+   Buy-to-melt picks the better buy: instant at the lowest existing
+   sell order (no broker fee, no slot), or placed at one tick above
+   the best buy plus the broker fee (one slot). The materials are
+   then sold instantly to existing buy orders (sales tax only), or
+   sold with a placed sell order when that pays more. */
 function meltBuyGainFor(byType, tid, fees) {
 	const info = state.reproc && state.reproc.get(tid);
 	const book = byType && byType.get(tid);
 	if (!info || !book) return null;
+	const bs = bestOf(book.sells, false);
 	const bb = bestOf(book.buys, true);
-	if (bb == null) return null;
-	const feeFactor = 1 - fees.salesTax - fees.broker;
+	if (bs == null && bb == null) return null;
+	const feeFactor = 1 - fees.salesTax; // instant sale of materials: sales tax only
 	const y = reprocYield(info.skillKey);
 	let perUnit = 0;
 	for (const m of info.materials) {
-		const mb = byType.get(m.materialTypeID);
-		const best = mb ? bestOf(mb.sells, false) : null;
+		const best = materialInstantBook(byType, m.materialTypeID).price;
 		if (best == null || !(best > 0)) return null;
-		perUnit +=
-			((m.quantity || 0) / info.portion) * y * undercut(best) * feeFactor;
+		perUnit += ((m.quantity || 0) / info.portion) * y * best * feeFactor;
 	}
 	perUnit = Math.max(0, perUnit - reprocessTaxPerUnit(info, y, perUnit));
-	return perUnit - overbid(bb) * (1 + fees.broker);
+	// Better of the two melt buys: instant at the lowest sell order
+	// (no fee, no slot), or placed at one tick above the best buy
+	// plus the broker fee. Ties go to placed, as with a plain flip.
+	const instGain = bs != null && bs > 0 ? perUnit - bs : null;
+	const placedGain =
+		bb != null && bb > 0 ? perUnit - overbid(bb) * (1 + fees.broker) : null;
+	if (instGain == null) return placedGain;
+	if (placedGain == null) return instGain;
+	return instGain > placedGain ? instGain : placedGain;
 }
 function meltHeldGainFor(byType, tid, fees) {
 	const info = state.reproc && state.reproc.get(tid);
@@ -3406,15 +3579,14 @@ function meltHeldGainFor(byType, tid, fees) {
 	if (!info || !book) return null;
 	const bs = bestOf(book.sells, false);
 	if (bs == null) return null;
-	const feeFactor = 1 - fees.salesTax - fees.broker;
+	const feeFactor = 1 - fees.salesTax - fees.broker; // selling as-is: a placed sell order
+	const matFactor = 1 - fees.salesTax; // instant sale of materials: sales tax only
 	const y = reprocYield(info.skillKey);
 	let perUnit = 0;
 	for (const m of info.materials) {
-		const mb = byType.get(m.materialTypeID);
-		const best = mb ? bestOf(mb.sells, false) : null;
+		const best = materialInstantBook(byType, m.materialTypeID).price;
 		if (best == null || !(best > 0)) return null;
-		perUnit +=
-			((m.quantity || 0) / info.portion) * y * undercut(best) * feeFactor;
+		perUnit += ((m.quantity || 0) / info.portion) * y * best * matFactor;
 	}
 	perUnit = Math.max(0, perUnit - reprocessTaxPerUnit(info, y, perUnit));
 	return perUnit - undercut(bs) * feeFactor;
@@ -3451,14 +3623,14 @@ async function loadAdjustedPrices() {
 				m.set(r.type_id, r.adjusted_price);
 		if (m.size) state.adjPrices = m;
 	} catch {
-		/* keep the last good prices; tax then uses sell-net value */
+		/* keep the last good prices; tax then uses instant net value */
 	}
 }
 /* Reprocessing tax per unit melted, in ISK. Tax is charged on the
    value of the materials you get back at CCP adjusted prices; when
-   a material has no adjusted price, fall back to its sell-net
+   a material has no adjusted price, fall back to its instant net
    value (the pre-tax perUnit share). Returns 0 when the rate is 0. */
-function reprocessTaxPerUnit(info, y, perUnitGrossSellNet) {
+function reprocessTaxPerUnit(info, y, perUnitGrossInstantNet) {
 	const rate = reprocessTaxRate();
 	if (!(rate > 0)) return 0;
 	let adjValue = 0;
@@ -3471,7 +3643,7 @@ function reprocessTaxPerUnit(info, y, perUnitGrossSellNet) {
 		}
 		adjValue += ((m.quantity || 0) / info.portion) * y * adj;
 	}
-	if (!ok) adjValue = perUnitGrossSellNet;
+	if (!ok) adjValue = perUnitGrossInstantNet;
 	return rate * adjValue;
 }
 /* Your yield share for one held type, from your skill levels. */
@@ -3496,33 +3668,97 @@ function reprocYield(skillKey) {
 		(1 + (bonus(skillKey, 2) / 100) * oreSkill)
 	);
 }
-/* Material value per unit of r, after your sell fees, or null when a
-   material has no sell price at this hub or the type cannot melt.
+/* Material value per unit of r, when the materials are sold instantly
+   to existing buy orders at this hub (highest buy price, after sales
+   tax, no broker fee), or null when a material has no buy order at
+   this hub or the type cannot melt.
    byType is this hub's order book; prices are per unit. */
+let _matOwnCache = { orders: null, hubId: null, buyIds: new Set(), sellIds: new Set() };
+/* Best competitor buy for one material and the volume at that price.
+   Your own buy orders never count. A junk price (spread test only) is
+   skipped, not fatal: the next price down may still be a real one. */
+function materialInstantBook(byType, tid) {
+	const book = byType && byType.get(tid);
+	if (!book) return { price: null, depth: 0 };
+	if (_matOwnCache.orders !== state.openOrders || _matOwnCache.hubId !== state.hubId) {
+		const buyIds = new Set(), sellIds = new Set();
+		for (const o of state.openOrders || []) {
+			if (o.location_id !== state.hubId) continue;
+			(o.is_buy_order ? buyIds : sellIds).add(o.order_id);
+		}
+		_matOwnCache = { orders: state.openOrders, hubId: state.hubId, buyIds, sellIds };
+	}
+	// Group competitor orders by price, best first. A junk best order
+	// (best buy under a third of the best sell ask, or best sell over
+	// 3x the best buy bid; spread test only) is skipped, not fatal:
+	// the next price down/up may still be a real price. Without this,
+	// one junk order at the top of a material book hid the whole
+	// material (e.g. Tritanium from a 350mm melt).
+	const buyByPrice = new Map(), sellByPrice = new Map();
+	for (const o of book.buys) {
+		if (_matOwnCache.buyIds.has(o.order_id) || !(o.price > 0) || !(o.volume_remain > 0)) continue;
+		buyByPrice.set(o.price, (buyByPrice.get(o.price) || 0) + (o.volume_remain || 0));
+	}
+	for (const o of book.sells) {
+		if (_matOwnCache.sellIds.has(o.order_id) || !(o.price > 0) || !(o.volume_remain > 0)) continue;
+		sellByPrice.set(o.price, (sellByPrice.get(o.price) || 0) + (o.volume_remain || 0));
+	}
+	const buyPrices = [...buyByPrice.keys()].sort((a, b) => b - a);
+	const sellPrices = [...sellByPrice.keys()].sort((a, b) => a - b);
+	const rawBestBuy = buyPrices.length ? buyPrices[0] : null;
+	// Usable sell ask for the junk test: the lowest sell within 3x of
+	// the best buy. A lone junk sell (e.g. 299M over a 100k buy) must
+	// not make every buy look junk, so when no sell sits within 3x of
+	// the best buy there is no usable sell reference and the buy test
+	// passes the best buy as-is. Accepting that buy can only understate
+	// the melt value (a junk buy sits far below the traded price), so
+	// the error stays on the safe side.
+	let usableSellAsk = null;
+	for (const pr of sellPrices) {
+		if (rawBestBuy == null || !sellPriceIsJunk(pr, overbid(rawBestBuy), null)) { usableSellAsk = undercut(pr); break; }
+	}
+	let price = null, depth = 0;
+	for (const pr of buyPrices) {
+		if (!buyPriceIsJunk(pr, usableSellAsk, null)) { price = pr; depth = buyByPrice.get(pr) || 0; break; }
+	}
+	return { price, depth };
+}
 function reprocessValue(r, byType, matNetCache) {
 	const info = state.reproc && state.reproc.get(r.typeId);
 	if (!info) return null;
 	const y = reprocYield(info.skillKey);
-	const feeFactor = 1 - r.fees.salesTax - r.fees.broker;
+	const feeFactor = 1 - r.fees.salesTax; // instant sale: sales tax only, no broker fee
+	const refQty = Math.max(1, r.buyQtyPlan || 0, r.heldHubQty || 0);
 	let perUnit = 0;
 	const list = [];
 	for (const m of info.materials) {
-		let net = matNetCache.get(m.materialTypeID);
-		if (net === undefined) {
-			net = null;
-			const book = byType.get(m.materialTypeID);
-			const best = book ? bestOf(book.sells, false) : null;
-			if (best != null && best > 0) net = undercut(best) * feeFactor;
-			matNetCache.set(m.materialTypeID, net);
+		let sale = matNetCache.get(m.materialTypeID);
+		if (sale === undefined) {
+			sale = materialInstantBook(byType, m.materialTypeID);
+			matNetCache.set(m.materialTypeID, sale);
 		}
-		if (net == null) return null; // unknown price: do not guess
+		if (sale.price == null || !(sale.price > 0)) return null; // no usable buy order: do not guess
 		const qtyUnit = ((m.quantity || 0) / info.portion) * y;
+		// Depth cap for the planned quantity (buyQtyPlan or held stock;
+		// 1 for a per-unit caller such as the cancel test). Units past
+		// the best-buy depth earn 0 here: meltSaleSteps may show a placed
+		// sell for the rest, but the gain must not count a sale the plan
+		// does not show (it may lose its slot grant). Safe side: never
+		// overstate the melt value.
+		const outQty = qtyUnit * refQty;
+		const instQty = Math.min(outQty, sale.depth);
+		const net =
+			outQty > 0
+				? (instQty * sale.price * feeFactor) / outQty
+				: 0;
 		perUnit += qtyUnit * net;
 		list.push({
 			tid: m.materialTypeID,
 			name: state.names.get(m.materialTypeID) || "Type " + m.materialTypeID,
 			qtyPerUnit: qtyUnit,
 			net,
+			price: sale.price,
+			depth: sale.depth,
 		});
 	}
 	const taxPerUnit = reprocessTaxPerUnit(info, y, perUnit);
@@ -3606,12 +3842,21 @@ function batchQty(portion, qty, canAffordQty) {
 }
 function actionUpfrontCost(r, a) {
 	const F = r.fees;
-	if (a.kind === "buy" || (a.kind === "reprocess" && a.buyToMelt))
+	if (a.kind === "reprocess" && a.buyToMelt && !a.instant)
+		return a.qty * a.price + Math.max(F.brokerMinIsk, a.qty * a.price * F.broker); // placed buy to melt: new order, broker fee paid
+	if (a.kind === "reprocess" && a.buyToMelt)
+		return a.instantCost != null ? a.instantCost : a.qty * a.price; // instant buy: fulfil sell orders, cheapest first, no broker fee; instantCost is the true ladder total when set
+	if (a.kind === "buy") {
+		if (a.instant)
+			return a.instantCost != null ? a.instantCost : a.qty * a.price; // instant buy: fulfil sell orders, cheapest first, no broker fee
 		return (
 			a.qty * a.price + Math.max(F.brokerMinIsk, a.qty * a.price * F.broker)
 		);
-	if (a.kind === "sell")
+	}
+	if (a.kind === "sell") {
+		if (a.instant) return 0; // instant sell: fulfil a buy order, no broker fee
 		return Math.max(F.brokerMinIsk, a.qty * a.price * F.broker);
+	}
 	if (a.kind === "reprice-buy")
 		return (
 			Math.max(0, (a.price - a.from) * a.qty) + relistFee(F, a.qty * a.price)
@@ -3620,7 +3865,63 @@ function actionUpfrontCost(r, a) {
 	return 0; // cancel
 }
 function stepKey(a) {
-	return a.kind + ":" + (a.orderId ?? "");
+	return a.kind + ":" + (a.orderId ?? "") + (a.matTypeId != null ? ":m" + a.matTypeId : "") + (a.instant ? ":i" : "");
+}
+/* Walk the instant buy ladder (cheapest sell orders first) and take
+   as many units as pay. One ladder step is one price with a quantity.
+   sellNetPerUnit is what one unit brings back (net sale price, or
+   melt value per unit). cashLimit is the wallet money for this trade;
+   pass a very large number for no limit. Stops at the first price
+   that does not pay (price >= sellNetPerUnit) because every later
+   price is higher and also does not pay. Returns null when not even
+   one unit pays. avgPrice is the true mean price paid, cost is the
+   true total, worstPrice is the highest price taken, gainPerUnit is
+   sellNetPerUnit minus avgPrice, totalGain is the gain for all units.
+   maxQty optionally caps the units (for example a buy plan).
+   opts.maxPrice drops prices above it, opts.minPrice skips prices
+   below it (the aboveAvg and buyFarBelowAvg guards, as a walk).
+   picks lists {price, qty} taken at each price used. */
+function instantBuyLadder(r, sellNetPerUnit, cashLimit, maxQty, opts) {
+	const list = r.instantBuyLadderList || [];
+	if (!list.length || !(sellNetPerUnit > 0)) return null;
+	const maxPrice = opts && opts.maxPrice != null ? opts.maxPrice : Infinity;
+	const minPrice = opts && opts.minPrice != null ? opts.minPrice : 0;
+	let remainingCash = cashLimit == null ? Infinity : cashLimit;
+	let left = maxQty == null ? Infinity : maxQty;
+	let qty = 0;
+	let cost = 0;
+	let worstPrice = 0;
+	let levelsUsed = 0;
+	const picks = [];
+	for (const step of list) {
+		if (step.price < minPrice) continue; // far below the traded average: skip this price, higher ones may still pay
+		if (step.price > maxPrice) break; // above the traded average: this price and all above are blocked
+		if (step.price >= sellNetPerUnit) break; // this price and all above do not pay
+		if (left <= 0 || remainingCash <= 0) break;
+		const afford = remainingCash === Infinity ? Infinity : Math.floor(remainingCash / step.price);
+		const take = Math.min(step.qty, left, afford);
+		if (!(take > 0)) break;
+		qty += take;
+		cost += take * step.price;
+		remainingCash -= take * step.price;
+		left -= take;
+		worstPrice = step.price;
+		levelsUsed++;
+		picks.push({ price: step.price, qty: take });
+		if (take < step.qty) break; // cash or plan ran out mid-level
+	}
+	if (!(qty > 0) || !(cost > 0)) return null;
+	const avgPrice = cost / qty;
+	return {
+		qty,
+		cost,
+		avgPrice,
+		worstPrice,
+		levelsUsed,
+		gainPerUnit: sellNetPerUnit - avgPrice,
+		totalGain: sellNetPerUnit * qty - cost,
+		picks,
+	};
 }
 /* Largest quantity (down from qty) whose fee fits the cash given. */
 function qtyWithinCash(r, kind, qty, price, cash) {
@@ -3640,6 +3941,14 @@ function qtyWithinCash(r, kind, qty, price, cash) {
 	// checks per case, no loops, so no freeze is possible.
 	const F = r.fees;
 	if (!(qty > 0) || !(price > 0) || !(cash > 0)) return 0;
+	if (kind === "buy-to-melt-instant")
+		return Math.min(qty, Math.floor(cash / price)); // no broker fee: price alone
+	if (kind === "buy-to-melt")
+		kind = "buy"; // placed buy to melt: same fee maths as a placed buy
+	if (kind === "buy-instant")
+		return Math.min(qty, Math.floor(cash / price)); // no broker fee: price alone
+	if (kind === "sell-instant")
+		return qty; // no broker fee: nothing upfront, any quantity sells now
 	if (actionUpfrontCost(r, { kind, qty, price }) <= cash) return qty;
 	const minFee = F.brokerMinIsk;
 	const vStar = minFee / F.broker; // order value where the two fee lines meet
@@ -3763,34 +4072,65 @@ function applyCapitalBudget(rows) {
 				.get(r)
 				.filter((a) => stepPriority(a) === tier && a.kind !== "wait");
 			for (const a of rawSteps) {
-				if ((r.badVolume || hasOpenBuyOrder(r)) && (a.kind === "buy" || (a.kind === "reprocess" && a.buyToMelt))) continue; // bad volume or buy order open: no buy money
+				if ((r.badVolume || hasOpenBuyOrder(r)) && a.kind === "buy") continue; // instant flip also blocked (plain flip, not melt); instant buy-to-melt is a reprocess step and stays
 				if (a.kind === "buy" || (a.kind === "reprocess" && a.buyToMelt)) {
-					let q = qtyWithinCash(r, "buy", a.qty, a.price, tradeRemaining);
-					if (a.kind === "reprocess" && a.buyToMelt)
-						q = batchQty(r.reprocess && r.reprocess.portion, q);
+					const isMeltBuy = a.kind === "reprocess" && a.buyToMelt;
+					// Instant melt buys fulfil sell orders (no broker fee).
+					// Placed melt buys open a new order: broker fee applies,
+					// so size them like a placed buy ("buy-to-melt").
+					const isInstantBuy = a.instant;
+					const meltCashKind = isMeltBuy ? (isInstantBuy ? "buy-to-melt-instant" : "buy-to-melt") : null;
+					let q = qtyWithinCash(r, meltCashKind || (isInstantBuy ? "buy-instant" : "buy"), a.qty, a.price, tradeRemaining);
+					if (isMeltBuy) q = batchQty(r.reprocess && r.reprocess.portion, q);
+					// Instant steps may span several sell prices: qty * price
+					// with the average price overstates cheap-first walks.
+					// Re-walk the ladder with this row's trade cash left so
+					// the cap and the deducted cost are the true totals.
+					let ladCost = null;
+					if (isInstantBuy && q > 0) {
+						const ladNet = isMeltBuy && r.reprocess ? r.reprocess.perUnit : (a.instant ? Math.max(r.sellKnown && r.sellPriceForMe != null ? r.sellPriceForMe * (1 - r.fees.salesTax - r.fees.broker) : -Infinity, r.instantSellPrice != null ? r.instantSellPrice * (1 - r.fees.salesTax) : -Infinity) : null);
+						if (ladNet != null && ladNet > 0) {
+							const lad = instantBuyLadder(r, ladNet, tradeRemaining, q, {
+								maxPrice: r.avgDay != null ? r.avgDay : undefined,
+								minPrice: r.avgDay != null ? r.avgDay / 3 : undefined,
+							});
+							q = lad ? lad.qty : 0;
+							if (isMeltBuy && q > 0) {
+								const lad2 = instantBuyLadder(r, ladNet, tradeRemaining, batchQty(r.reprocess && r.reprocess.portion, q), {
+									maxPrice: r.avgDay != null ? r.avgDay : undefined,
+									minPrice: r.avgDay != null ? r.avgDay / 3 : undefined,
+								});
+								ladCost = lad2 ? lad2.cost : null;
+								q = lad2 ? lad2.qty : 0;
+							} else ladCost = lad ? lad.cost : null;
+						}
+					}
 					r._buyQtyCap = q;
 					if (q > 0) {
-						const cost = actionUpfrontCost(r, {
-							kind: "buy",
-							qty: q,
-							price: a.price,
-						});
+						const cost = isInstantBuy
+							? (ladCost != null ? ladCost : q * a.price)
+							: actionUpfrontCost(r, {
+									...(isMeltBuy ? { kind: "reprocess", buyToMelt: true } : { kind: "buy" }),
+									qty: q,
+									price: a.price,
+								});
 						remaining -= cost;
 						tradeRemaining -= cost;
 						if (q !== a.qty) r.buyQtyPlan = q;
 					}
 				} else if (a.kind === "sell") {
-					const q = qtyWithinCash(r, "sell", a.qty, a.price, tradeRemaining);
-					r._sellQtyCap = q;
+					const q = qtyWithinCash(r, a.instant ? "sell-instant" : "sell", a.qty, a.price, tradeRemaining);
+					if (!a.forMaterial) r._sellQtyCap = q;
 					if (q > 0) {
 						const cost = actionUpfrontCost(r, {
 							kind: "sell",
+							instant: !!a.instant,
 							qty: q,
 							price: a.price,
 						});
 						remaining -= cost;
 						tradeRemaining -= cost;
-						if (q !== a.qty) r.sellQtyPlan = q;
+						if (q !== a.qty && !a.forMaterial) r.sellQtyPlan = q;
 					}
 				} else if (a.kind !== "cancel") {
 					const cost = actionUpfrontCost(r, a);
@@ -3817,54 +4157,78 @@ function applyCapitalBudget(rows) {
    buy, or a sell of held stock with no sell order open yet for it.
    Reprice and cancel steps reuse an order you already have. */
 function actionNeedsSlot(r, a) {
+	// An instant step fulfils an existing order: it opens no new order,
+	// so it needs no free slot.
+	if (a.instant) return false;
 	if (a.kind === "buy") return true;
+	// A placed buy-to-melt opens a new buy order, so it needs a free
+	// slot. An instant buy-to-melt fulfills an existing sell order and
+	// was already excluded above (a.instant).
 	if (a.kind === "reprocess" && a.buyToMelt) return true;
-	if (a.kind === "sell") return !r.mySellOrders.length;
+	if (a.kind === "sell") {
+		if (a.forMaterial) {
+			const mine = a.matTypeId != null && (state.openOrders || []).some((o) => !o.is_buy_order && o.location_id === state.hubId && o.type_id === a.matTypeId);
+			return !mine;
+		}
+		return !r.mySellOrders.length;
+	}
 	return false;
 }
-/* Give your free slots to new orders, buy-to-melt first: a buy-to-melt
-   order wins a slot over a new sell of stock you hold and over any
-   fresh buy. A held-stock melt needs no slot. Within the same kind the
+/* Give your free slots to new placed orders, placed buys first: a
+   fresh placed buy wins a slot over a new sell of stock you hold.
+   An instant buy-to-melt fulfils an existing sell order and needs
+   no slot at all. A held-stock melt needs no slot. Within the same kind the
    best ISK/day wins. Rows past the limit lose only their new-order
    steps: a row with a reprice or cancel step stays, a row with nothing
    left is dropped. Rows keep their result in slotGranted, so the detail
    view (which calls buildActions again) shows the
    same steps. */
 function applySlotBudget(rows) {
-	const free = slotsAfterCancels();
+	// Use the slots free now, the same count the header shows.
+	// Slots freed by a planned cancel are not spent here: the new
+	// order is not open yet. Each new order takes one slot on its own:
+	// a row can need several (a buy plus placed sells for the melt
+	// materials), and a row grant of one would show them all.
+	const free = freeOrderSlots();
 	if (free == null) return;
-	const stepsOf = new Map(rows.map((r) => [r, buildActions(r)]));
-	const needing = rows.filter((r) =>
-		stepsOf.get(r).some((a) => actionNeedsSlot(r, a)),
-	);
-	const slotRank = new Map(
-		needing.map((r) => [
-			r,
-			Math.min(
-				...stepsOf
-					.get(r)
-					.filter((a) => actionNeedsSlot(r, a))
-					.map(stepPriority),
-			),
-		]),
-	);
-	needing.sort(
-		(a, b) =>
-			slotRank.get(a) - slotRank.get(b) ||
-			(b.score != null ? b.score : b.iskPerDay) -
-				(a.score != null ? a.score : a.iskPerDay) ||
-			(b.profitPerCapital || 0) - (a.profitPerCapital || 0) ||
-			b.iskPerDay - a.iskPerDay ||
-			b.profitUnit - a.profitUnit,
-	);
-	needing.forEach((r, i) => {
-		r.slotGranted = i < free;
-	});
-	// Rebuilt fresh on purpose: slotGranted was just set, and
-	// buildActions reads it to drop new-order steps on denied rows.
-	// The steps built at the top of this function predate the grant.
-	for (const r of needing) {
-		if (r.slotGranted) continue;
+	for (const r of rows) r.slotGranted = true;
+	const denied = new Set();
+	{ // free may be 0: then every candidate is denied
+		// Rank every new-order step, best first: placed buys win over
+		// new sells (step priority), then best score. Grant the first
+		// free steps. The rest are denied by key, so buildActions
+		// drops only those steps and keeps the row's other steps.
+		const cands = [];
+		for (const r of rows) {
+			for (const a of buildActions(r)) {
+				if (!actionNeedsSlot(r, a)) continue;
+				const slotPrio = a.kind === "buy" && !a.instant ? 0 : a.kind === "reprocess" && a.buyToMelt && !a.instant ? 0 : stepPriority(a);
+				cands.push({ r, a, key: r.typeId + ":" + a.kind + ":" + (a.orderId ?? "") + (a.matTypeId != null ? ":m" + a.matTypeId : "") + (a.instant ? ":i" : ""), prio: slotPrio });
+			}
+		}
+		cands.sort(
+			(x, y) =>
+				x.prio - y.prio ||
+				(y.r.score != null ? y.r.score : y.r.iskPerDay) -
+					(x.r.score != null ? x.r.score : x.r.iskPerDay) ||
+				(y.r.profitPerCapital || 0) - (x.r.profitPerCapital || 0) ||
+				y.r.iskPerDay - x.r.iskPerDay ||
+				y.r.profitUnit - x.r.profitUnit,
+		);
+		// Grant floor 0: no new order appears when no slot is free.
+		for (let i = Math.max(0, free); i < cands.length; i++) denied.add(cands[i].key);
+	}
+	for (const r of rows) {
+		// Per-row keys: the same step shape on two rows must not deny
+		// each other. slotGranted stays as the row-level flag for the
+		// placed-buy gate; the step set decides all other new orders.
+		const mine = new Set(
+			[...denied].filter((k) => k.startsWith(r.typeId + ":")),
+		);
+		r._slotDeniedSteps = mine.size ? mine : null;
+		const buyDenied = mine.has(r.typeId + ":buy:");
+		const meltDenied = mine.has(r.typeId + ":reprocess:");
+		r.slotGranted = !(buyDenied || meltDenied || (free === 0 && mine.size > 0));
 		r.actionText = buildActions(r)
 			.map((a) => `${a.text}`)
 			.join(" Then: ");
@@ -3930,13 +4294,166 @@ function scheduleDelayRefresh(expiresAt) {
    Fills are proven from the order itself: volume_total above
    volume_remain means it filled at least once. A dead buy traps
    wallet money and one order slot even when today's price looks
-   fine, so buildActions cancels it and slotsAfterCancels may reuse
-   its slot for a better order. */
+   fine, so buildActions cancels it, which frees its slot for a new
+   order. */
 const DEAD_ORDER_DAYS = 10;
 function isDeadBuyOrder(o) {
 	if (!o || !o.is_buy_order) return false;
 	if ((o.volume_total | 0) !== (o.volume_remain | 0)) return false; // filled at least once
 	return daysOld(o.issued) >= DEAD_ORDER_DAYS;
+}
+/* Sales for the materials a reprocess step gives back. For each
+   material, pick the better net per unit: instant sale to the best
+   competitor buy order (sales tax only, no slot, capped by that
+   order's volume) or a placed sell order one tick below the lowest
+   competitor sell (sales tax plus broker fee; needs a free slot
+   unless you already have a sell order for that material, in which
+   case the step only joins it). Placed wins ties. A material with
+   no usable sale gets no step. Materials the user already holds a
+   sell order for join that order only when the step price is that
+   order's price; a cheaper competitor sell means no step here (the
+   material's own row carries the reprice step). The instant depth
+   is the total volume of competitor buy orders at the best price. */
+function meltSaleSteps(r, list, slotOk, tradeCap) {
+	const out = [];
+	const byType = state.byType;
+	if (!byType || !list || !list.length) return out;
+	const F = r.fees;
+	const mySellByType = new Map();
+	const myBuyByType = new Map();
+	for (const o of state.openOrders || []) {
+		if (o.location_id !== state.hubId) continue;
+		const tgt = o.is_buy_order ? myBuyByType : mySellByType;
+		const arr = tgt.get(o.type_id) || [];
+		arr.push(o);
+		tgt.set(o.type_id, arr);
+	}
+	for (const m of list) {
+		const matQty = Math.floor(m.qty || 0);
+		if (!(matQty > 0)) continue;
+		const book = byType.get(m.tid);
+		if (!book) continue;
+		const mySells = mySellByType.get(m.tid) || [];
+		const mySellIds = new Set(mySells.map((o) => o.order_id));
+		const myLow = mySells.length ? Math.min(...mySells.map((o) => o.price)) : null;
+		const myBuyIdsMat = new Set((myBuyByType.get(m.tid) || []).map((o) => o.order_id));
+		const compBuyList = book.buys.filter((o) => !myBuyIdsMat.has(o.order_id));
+		const compSellList = book.sells.filter((o) => !mySellIds.has(o.order_id));
+		// No material history is loaded per row here, so the junk test
+		// uses the spread only. Walk prices, best first, and take the
+		// first non-junk price on each side. One junk order at the top
+		// of the book must not hide the whole material.
+		const buyByPriceM = new Map(), sellByPriceM = new Map();
+		for (const o of compBuyList) {
+			if (!(o.price > 0) || !(o.volume_remain > 0)) continue;
+			buyByPriceM.set(o.price, (buyByPriceM.get(o.price) || 0) + (o.volume_remain || 0));
+		}
+		for (const o of compSellList) {
+			if (!(o.price > 0) || !(o.volume_remain > 0)) continue;
+			sellByPriceM.set(o.price, (sellByPriceM.get(o.price) || 0) + (o.volume_remain || 0));
+		}
+		const buyPricesM = [...buyByPriceM.keys()].sort((a, b) => b - a);
+		const sellPricesM = [...sellByPriceM.keys()].sort((a, b) => a - b);
+		const rawBestBuyM = buyPricesM.length ? buyPricesM[0] : null;
+		const rawBestSellM = sellPricesM.length ? sellPricesM[0] : null;
+		const rawSellAskM = (() => {
+			for (const pr of sellPricesM) {
+				if (rawBestBuyM == null || !sellPriceIsJunk(pr, overbid(rawBestBuyM), null)) return undercut(pr);
+			}
+			return null;
+		})();
+		let instPrice = null, instDepth = 0;
+		for (const pr of buyPricesM) {
+			if (!buyPriceIsJunk(pr, rawSellAskM, null)) { instPrice = pr; instDepth = buyByPriceM.get(pr) || 0; break; }
+		}
+		let bestCompSell = null;
+		for (const pr of sellPricesM) {
+			const bidM = instPrice != null ? overbid(instPrice) : rawBestBuyM != null ? overbid(rawBestBuyM) : null;
+			if (!sellPriceIsJunk(pr, bidM, null)) { bestCompSell = pr; break; }
+		}
+		const junkSellMat = rawBestSellM != null && bestCompSell == null;
+		const sellAskRaw = bestCompSell != null ? undercut(bestCompSell) : null;
+		// Placed sell price: join your own low sell when it is not beaten
+		// by a usable competitor sell; otherwise skip (your reprice step
+		// on the material row handles it). No own sell: one tick below
+		// the lowest usable competitor sell.
+		let placedPrice = null;
+		let joinsMine = false;
+		if (myLow != null) {
+			if (bestCompSell == null || junkSellMat || myLow <= sellAskRaw) {
+				placedPrice = myLow;
+				joinsMine = true;
+			}
+		} else if (bestCompSell != null && !junkSellMat) {
+			placedPrice = sellAskRaw;
+		}
+		const instNet = instPrice != null ? instPrice * (1 - F.salesTax) : null;
+		const placedNet = placedPrice != null ? placedPrice * (1 - F.salesTax - F.broker) : null;
+		// A placed sell that pays more still needs a granted slot (or
+		// joins your own order). Without one it cannot be shown, so the
+		// instant sale must fall back and show for the part the best
+		// buy orders take. Before, placed winning on price suppressed
+		// the instant step and the slot gate suppressed the placed
+		// step, so the material vanished entirely.
+		const matSlotKey = `${r.typeId}:sell::m${m.tid}`;
+		const slotDeniedMat = r._slotDeniedSteps || null;
+		const placedAvailable =
+			placedPrice != null &&
+			(joinsMine || (slotOk && !(slotDeniedMat && slotDeniedMat.has(matSlotKey))));
+		const useInstant =
+			instNet != null &&
+			instDepth > 0 &&
+			(!placedAvailable || placedNet == null || instNet > placedNet);
+		if (useInstant) {
+			const qty = Math.min(matQty, instDepth);
+			if (!(qty > 0)) continue;
+			out.push({
+				kind: "sell",
+				instant: true,
+				forMaterial: m.name,
+				matTypeId: m.tid,
+				qty,
+				price: instPrice,
+				short: `${m.name} ${fmtNum(qty)} × ${fmtPrice(instPrice)}`,
+				text: `Sell ${fmtNum(qty)} ${m.name} from the melt instantly for ${fmtIsk(instPrice)} each (total ${fmtIsk(qty * instPrice)}), to the highest buy order here. No broker fee, no order slot.${placedNet != null && placedAvailable ? ` A placed sell pays ${fmtIsk(placedNet)} per unit after fees; this instant sell pays ${fmtIsk(instNet)} per unit, so it wins.` : placedNet != null ? ` A placed sell pays ${fmtIsk(placedNet)} per unit after fees, but it needs a free order slot you do not have for this material now; this instant sell pays ${fmtIsk(instNet)} per unit.` : ""} Only buy orders at the best price are used; units past their volume stay for a placed sell.`,
+			});
+		} else if (placedAvailable) {
+			let qty = matQty;
+			qty = qtyWithinCash(r, "sell", qty, placedPrice, tradeCap);
+			if (!(qty > 0)) continue;
+			out.push({
+				kind: "sell",
+				forMaterial: m.name,
+				matTypeId: m.tid,
+				qty,
+				price: placedPrice,
+				short: `${m.name} ${fmtNum(qty)} × ${fmtPrice(placedPrice)}`,
+				text: joinsMine
+					? `Sell ${fmtNum(qty)} ${m.name} from the melt at ${fmtIsk(placedPrice)} each (total ${fmtIsk(qty * placedPrice)}), joining your sell order here for ${m.name}. No new slot needed.`
+					: `Sell ${fmtNum(qty)} ${m.name} from the melt for ${fmtIsk(placedPrice)} each (total ${fmtIsk(qty * placedPrice)}), by placing a sell order here. It needs one free order slot. One tick below the lowest sell of ${fmtIsk(bestCompSell)}.`,
+			});
+		}
+		// When the instant sale wins but only covers part of the melt
+		// output, and a placed sell is also usable, the remainder still
+		// needs a home: add the placed step for the rest.
+		if (useInstant && placedAvailable) {
+			const rest = matQty - Math.min(matQty, instDepth);
+			if (rest > 0) {
+				let qty2 = qtyWithinCash(r, "sell", rest, placedPrice, tradeCap);
+				if (qty2 > 0)
+					out.push({
+						kind: "sell",
+						forMaterial: m.name,
+						matTypeId: m.tid,
+						qty: qty2,
+						price: placedPrice,
+						short: `${m.name} ${fmtNum(qty2)} × ${fmtPrice(placedPrice)} · rest`,
+						text: `Sell the other ${fmtNum(qty2)} ${m.name} from the melt for ${fmtIsk(placedPrice)} each (total ${fmtIsk(qty2 * placedPrice)}), placing them after the instant sale above.${myLow != null && joinsMine ? " They join your sell order here." : " It needs one free order slot."}`,
+					});
+			}
+		}
+	}
+	return out;
 }
 function buildActions(r) {
 	/* Only actions the user can perform right now are returned:
@@ -3954,15 +4471,27 @@ function buildActions(r) {
 	 *   with the time left instead of as an action you can do now. */
 	const steps = [];
 	if (!state.hasAuth || state.docked !== true || !state.hubId) return steps;
-	const freeSlots = slotsAfterCancels() ?? 0;
+	const freeSlots = freeOrderSlots() ?? 0;
+	// Row-level gate for the placed buy and placed melt buy. Other
+	// new orders (placed sells) are granted one by one in
+	// applySlotBudget; their denial set is checked at push time.
 	const slotOk = freeSlots > 0 && r.slotGranted !== false;
 	// A sell with no sell order open yet is a NEW order: it needs a slot,
 	// even if slotGranted was never set (a row built before applySlotBudget).
 	const sellNeedsSlot = !r.mySellOrders.length;
-	const sellSlotOk = !sellNeedsSlot || slotOk;
 	const cap = tradingCapital();
 	const tradeCap = tradeCapital(); // new buys/sells: wallet minus the repricing reserve
 	const deniedSteps = r._unaffordSteps || null;
+	// New orders past the free-slot limit, set by applySlotBudget.
+	// The row flag slotGranted still gates the plain and melt placed
+	// buys; this set gates every other new-order step (placed sells
+	// of held stock and of melt materials).
+	const slotDenied = r._slotDeniedSteps || null;
+	const slotKeyOf = (a) => `${r.typeId}:${a.kind}:${a.orderId ?? ""}${a.matTypeId != null ? ":m" + a.matTypeId : ""}${a.instant ? ":i" : ""}`;
+	// Placed held-stock sell: join your own order needs no slot. A new
+	// order needs one granted slot for this step (or, before any
+	// grant ran, at least one free slot now).
+	const sellSlotOk = !sellNeedsSlot || (slotDenied == null ? freeSlots > 0 : !(slotDenied && slotDenied.has(r.typeId + ":sell:")));
 	const payableOk = (a) =>
 		cap > 0 &&
 		actionUpfrontCost(r, a) <= cap &&
@@ -3973,10 +4502,26 @@ function buildActions(r) {
 	// the melt (Synth X-Instinct Booster) can lose on the sell flip yet
 	// pay after melting, so a sell-only test told the user to cancel
 	// the order the tool itself had just told him to place.
-	for (const o of r.myBuyOrders) {
+		for (const o of r.myBuyOrders) {
 		const buyCost = o.price * (1 + r.fees.broker);
+		// Best sale you can still get: a placed sell after its fees, or
+		// an instant sell to the best buy after sales tax only. The
+		// cancel test uses the better one, so a buy is not cancelled
+		// when the instant sale still pays.
+		const instSellNet =
+			r.instantSellPrice != null
+				? r.instantSellPrice * (1 - r.fees.salesTax)
+				: null;
+		const placedSellNet = r.sellKnown
+			? r.sellPriceForMe * (1 - r.fees.salesTax - r.fees.broker)
+			: null;
 		const net =
-			r.sellPriceForMe * (1 - r.fees.salesTax - r.fees.broker) - buyCost;
+			placedSellNet == null && instSellNet == null
+				? -Infinity
+				: Math.max(
+						placedSellNet == null ? -Infinity : placedSellNet,
+						instSellNet == null ? -Infinity : instSellNet,
+					) - buyCost;
 		const meltNet =
 			r.reprocess && r.reprocess.portion === 1
 				? r.reprocess.perUnit - buyCost
@@ -3987,7 +4532,9 @@ function buildActions(r) {
 		if (o.is_buy_order && (loses || dead)) {
 			const text = dead && !loses
 				? `Cancel your buy at ${fmtIsk(o.price)} for ${fmtNum(o.volume_remain)} units. It has had no fills for ${Math.round(daysOld(o.issued))} days, so it ties up ${fmtIsk(o.price * o.volume_remain)} and one order slot.`
-				: `Cancel your buy at ${fmtIsk(o.price)} for ${fmtNum(o.volume_remain)} units. You would lose ${fmtIsk(Math.abs(net))} per unit at the sell price of ${fmtIsk(r.sellPriceForMe)}.`;
+				: !isFinite(net)
+					? `Cancel your buy at ${fmtIsk(o.price)} for ${fmtNum(o.volume_remain)} units. No usable sale price is known here, so the melt test decides this cancel.`
+					: `Cancel your buy at ${fmtIsk(o.price)} for ${fmtNum(o.volume_remain)} units. You would lose ${fmtIsk(Math.abs(net))} per unit at the sell price of ${fmtIsk(r.sellKnown ? r.sellPriceForMe : null)}.`;
 			if (waitMs > 0) {
 				scheduleDelayRefresh(Date.now() + waitMs);
 				steps.push(
@@ -4042,62 +4589,210 @@ function buildActions(r) {
 	// the sell step below is the action for stock in the hangar, and showing
 	// BUY too would ask for a second slot and a second purchase of an item
 	// you already have.
-	if (
+	// Fresh buy (placed order) needs a free slot. Buy-to-melt is instant
+	// (fulfils the lowest sell order): no slot, no broker fee, so it gets
+	// its own gate below and does not need slotOk, an open-buy block, or
+	// steady volume — the game fills it now, at the lowest sell price.
+	const instantBuyPrice = r.instantBuyPrice ?? null;
+	const instantMeltPays =
+		instantBuyPrice != null &&
+		instantBuyPrice > 0 &&
+		r.reprocess &&
+		r.reprocess.instantBuyCost != null &&
+		r.reprocess.perUnit - r.reprocess.instantBuyCost > 0 &&
+		!r.mySellOrders.length &&
+		r.heldHubQty <= 0 &&
+		r.buyQtyPlan > 0;
+		const placedBuyOk =
 		!hasOpenBuyOrder(r) &&
 		!r.mySellOrders.length &&
 		r.heldHubQty <= 0 &&
 		slotOk &&
 		r.buyQtyPlan > 0 &&
-		!r.badVolume
-	) {
-		const unitCost = r.buyPriceForMe * (1 + r.fees.broker);
-		const unitNet =
-			r.sellPriceForMe * (1 - r.fees.salesTax - r.fees.broker) - unitCost;
-		// Quantity the wallet can pay for in full now (price + broker fee),
-		// also held down by the shared-wallet split in applyCapitalBudget.
-		let qty =
+		!r.badVolume;
+	// No placed-buy path (no slot, open buy, bad volume, held stock): the
+	// instant melt can still show. The placed melt cannot, as it is
+	// a placed buy. When the placed path exists, the choice below
+	// picks between the two sides. A plain instant flip is not offered:
+	// buying at the lowest sell and selling one tick below it never pays.
+	if (instantMeltPays && !placedBuyOk) {
+		// Instant buy-to-melt with no placed-buy path (no free slot, or
+		// no placed flip): still showable. Sized by the wallet alone,
+		// in whole batches, walking the sell orders cheapest first.
+		const rp0 = r.reprocess;
+		const meltUnitGain0 = rp0.perUnit - rp0.instantBuyCost;
+		let want0 =
 			r._buyQtyCap != null
 				? Math.min(r.buyQtyPlan, r._buyQtyCap)
 				: r.buyQtyPlan;
+		// One batch must fit: seed the walk with full batches, then trim
+		// to whole batches after (batchQty), so no unit is left unmeltable.
+		const portion0 = Math.max(1, rp0.portion || 1);
+		const seed0 = r._buyQtyCap != null ? want0 : Math.max(want0, portion0);
+		const walk0 = instantBuyLadder(r, rp0.perUnit, tradeCap, seed0, {
+			maxPrice: r.avgDay != null ? r.avgDay : undefined,
+			minPrice: r.avgDay != null ? r.avgDay / 3 : undefined,
+		});
+		const qty0 = walk0 ? batchQty(portion0, walk0.qty) : 0;
+		const lad0 = walk0 && qty0 > 0 ? instantBuyLadder(r, rp0.perUnit, tradeCap, qty0, {
+			maxPrice: r.avgDay != null ? r.avgDay : undefined,
+			minPrice: r.avgDay != null ? r.avgDay / 3 : undefined,
+		}) : null;
+		if (lad0) {
+			const taxTxt0 =
+				rp0.taxRate > 0
+					? ` Reprocessing tax here: ${fmtPct(rp0.taxRate, 2)} of the melt value (${fmtIsk(rp0.taxPerUnit)} per unit${rp0.taxKnown ? "" : ", estimated from instant buy prices"}).`
+					: state.hubIsUpwell
+						? ` Player-structure reprocessing tax is set by the owner; assumed 0% here.`
+						: "";
+			const outTxt0 = rp0.list.map((m) => `${fmNum2(m.qtyPerUnit * qty0)} ${m.name}`).join(", ");
+			const lvlTxt0 = lad0.levelsUsed > 1 ? ` Prices paid: ${lad0.picks.map((p) => `${fmtNum(p.qty)} at ${fmtIsk(p.price)}`).join(", ")}.` : "";
+			const gainTxt0 = lad0.levelsUsed > 1 ? fmtIsk(lad0.gainPerUnit) : fmtIsk(meltUnitGain0);
+			steps.push({
+				kind: "reprocess",
+				buyToMelt: true,
+				instant: true,
+				qty: qty0,
+				price: lad0.avgPrice,
+				instantCost: lad0.cost,
+				short: `${fmtNum(qty0)} × ${fmtPrice(lad0.avgPrice)} · +${fmtIsk(lad0.totalGain)} melt${rp0.portion > 1 ? ` · batches of ${fmtNum(rp0.portion)}` : ""}`,
+				text: `Buy ${fmtNum(qty0)} instantly for ${fmtIsk(lad0.avgPrice)} each on average (total ${fmtIsk(lad0.cost)}), by taking the cheapest sell orders here first. No broker fee, no order slot.${lvlTxt0} Then reprocess them: you get ${outTxt0}, worth ${fmtIsk(rp0.perUnit * qty0)} when sold instantly to existing buy orders, after sales tax and reprocessing tax, at ${fmtPct(rp0.yieldPct / 100, 0)} yield, ${gainTxt0} more per unit than the instant buy cost.${taxTxt0} (Yield assumes a 50% base: a plain station, or an Upwell structure with no rig counted.)`,
+				list: rp0.list.map((m) => ({ ...m, qty: m.qtyPerUnit * qty0 })),
+				gain: lad0.totalGain,
+			});
+			for (const ms of meltSaleSteps(r, steps[steps.length - 1].list, slotOk, tradeCap))
+				if (!(slotDenied && slotDenied.has(slotKeyOf(ms)))) steps.push(ms);
+		}
+	}
+	// Fresh buy: placed buy to melt or placed flip. The instant melt
+	// inside this block still needs no slot; it only runs here when a
+	// placed path exists, so the block can pick the better side.
+	if (placedBuyOk) {
+		let qty = r.buyQtyPlan;
+		if (r._buyQtyCap != null) qty = Math.min(qty, r._buyQtyCap);
 		qty = qtyWithinCash(r, "buy", qty, r.buyPriceForMe, tradeCap);
 		// Reprocessing needs full batches. If melt pays, size the buy to
 		// whole batches only, so no bought unit is left unmeltable.
-		if (r.reprocess && r.reprocess.perUnit - unitCost > 0)
-			qty = batchQty(r.reprocess.portion, qty);
-		const hasSell = r.bestSell != null;
-		const sellPays = hasSell && unitNet > 0;
-		const meltPays = r.reprocess && r.reprocess.perUnit - unitCost > 0;
+		// Melt pays is judged on the instant (lowest sell) cost, and the
+		// quantity is re-sized on that price: the placed-buy quantity
+		// above used the buy price plus broker fee, which would under-
+		// or over-size an instant buy. Plain buy sizing stays as-is.
+		// Best melt buy pays (either side, per r.reprocess.gainBuy). The
+		// branch below picks instant or placed by true per-unit gain; qty
+		// here is the placed batch size and only gates that branch, as
+		// the instant branch uses its own ladder quantity.
+		const meltPaysEarly = r.reprocess && r.reprocess.gainBuy > 0;
+		if (meltPaysEarly) {
+			let mq =
+				r._buyQtyCap != null
+					? Math.min(r.buyQtyPlan, r._buyQtyCap)
+					: r.buyQtyPlan;
+			// Placed batch size (bid plus broker fee). Seed with one batch
+			// when no budget cap is set, so a small plan still sizes to a
+			// full batch; a set cap (even 0) is never exceeded.
+			const portionE = Math.max(1, r.reprocess.portion || 1);
+			const seedE = r._buyQtyCap != null ? mq : Math.max(mq, portionE);
+			const qPlacedE = qtyWithinCash(r, "buy", seedE, r.buyPriceForMe, tradeCap);
+			qty = batchQty(portionE, qPlacedE);
+		}
+		const placedUnitCost = r.buyPriceForMe * (1 + r.fees.broker);
+		const placedSellNet = r.sellKnown && r.sellPriceForMe != null
+			? r.sellPriceForMe * (1 - r.fees.salesTax - r.fees.broker)
+			: null;
+		const instantSellNetF =
+			r.instantSellPrice != null
+				? r.instantSellPrice * (1 - r.fees.salesTax)
+				: null;
+		const bestSellNetF =
+			placedSellNet == null && instantSellNetF == null
+				? null
+				: Math.max(
+						placedSellNet == null ? -Infinity : placedSellNet,
+						instantSellNetF == null ? -Infinity : instantSellNetF,
+					);
+		const unitCost = placedUnitCost;
+		const unitNet =
+			bestSellNetF == null ? -Infinity : bestSellNetF - unitCost;
+		const hasSell = r.sellKnown;
+		const sellPays = bestSellNetF != null && unitNet > 0;
+		const meltPays = r.reprocess && r.reprocess.gainBuy > 0; // either buy side pays; the winner is picked below by true gain
+		// Ladder walk for the instant melt option in this block. It stops
+		// at the first sell price that does not pay, so units never go
+		// past the orders that pay. The walk is repeated at the capped
+		// quantity in the branch, so the price, total, and gain shown
+		// are always true.
+		const ladderOpts = {
+			maxPrice: r.avgDay != null ? r.avgDay : undefined,
+			minPrice: r.avgDay != null ? r.avgDay / 3 : undefined,
+		};
+		const meltWant = r._buyQtyCap != null ? Math.min(r.buyQtyPlan, r._buyQtyCap) : r.buyQtyPlan;
+		const meltWalk = meltPays ? instantBuyLadder(r, r.reprocess.perUnit, tradeCap, r._buyQtyCap != null ? meltWant : Math.max(meltWant, Math.max(1, r.reprocess.portion || 1)), ladderOpts) : null;
+		const meltLad = meltWalk ? instantBuyLadder(r, r.reprocess.perUnit, tradeCap, batchQty(r.reprocess.portion, meltWalk.qty), ladderOpts) : null;
+		// Placed buy-to-melt: buy at buyPriceForMe plus the broker fee
+		// (unitCost), whole batches in qty above. It needs a free slot
+		// and the placed-buy blocks (placedBuyOk); the instant melt
+		// needs neither. Either side wins only if it pays more per
+		// unit; ties go to placed, as with a plain flip.
+		const placedMeltUsable = placedBuyOk && qty > 0 && !aboveAvg(r, r.buyPriceForMe) && !buyFarBelowAvg(r, r.buyPriceForMe); // qty>0: a full placed batch fits the wallet; else the instant melt can still win
+		const placedMeltGain = meltPays ? r.reprocess.perUnit - unitCost : null;
+		const meltInstantUsable = !!(meltLad && meltLad.gainPerUnit > 0);
+		const useInstantMelt = meltInstantUsable && (!placedMeltUsable || meltLad.gainPerUnit > placedMeltGain);
+		const usePlacedMelt = placedMeltUsable && placedMeltGain > 0 && !useInstantMelt;
+		const bestMeltGainUnit = useInstantMelt ? meltLad.gainPerUnit : usePlacedMelt ? placedMeltGain : null;
 		if (
-			qty > 0 &&
-			meltPays &&
-			(!sellPays || r.reprocess.perUnit - unitCost > unitNet) &&
-			!aboveAvg(r, r.buyPriceForMe) &&
-			!buyFarBelowAvg(r, r.buyPriceForMe)
+			bestMeltGainUnit != null &&
+			(useInstantMelt || qty > 0) &&
+			(!sellPays || bestMeltGainUnit > unitNet)
 		) {
 			// Buy before reprocessing. If selling as-is also pays, the
 			// text says so; the buy step stays the comparison, not a
 			// second order to place.
 			const rp = r.reprocess;
-			const meltUnitGain = rp.perUnit - unitCost;
+			const meltUnitGain = meltLad ? meltLad.gainPerUnit : placedMeltGain;
 			const taxTxt =
 				rp.taxRate > 0
-					? ` Reprocessing tax here: ${fmtPct(rp.taxRate, 2)} of the melt value (${fmtIsk(rp.taxPerUnit)} per unit${rp.taxKnown ? "" : ", estimated from sell prices"}).`
+					? ` Reprocessing tax here: ${fmtPct(rp.taxRate, 2)} of the melt value (${fmtIsk(rp.taxPerUnit)} per unit${rp.taxKnown ? "" : ", estimated from instant buy prices"}).`
 					: state.hubIsUpwell
 						? ` Player-structure reprocessing tax is set by the owner; assumed 0% here.`
 						: "";
 			const outTxt = rp.list
-				.map((m) => `${fmNum2(m.qtyPerUnit * qty)} ${m.name}`)
+				.map((m) => `${fmNum2(m.qtyPerUnit * (usePlacedMelt ? qty : meltLad.qty))} ${m.name}`)
 				.join(", ");
+			if (usePlacedMelt) {
+				// Placed buy to melt wins: a new buy order at buyPriceForMe.
+				// Broker fee is paid on the order; one free slot is needed.
+				const tickTxtM = r.buyTargetExMe != null ? " One tick above the best buy of " + fmtIsk(r.bestBuyExMe != null ? r.bestBuyExMe : r.bestBuy) + "." : "";
+				const compTxtM = meltLad ? ` An instant buy pays ${fmtIsk(meltLad.gainPerUnit)} per unit; this placed buy pays ${fmtIsk(placedMeltGain)} per unit, so it wins.` : ` No instant buy pays here; this placed buy pays ${fmtIsk(placedMeltGain)} per unit, so it wins.`;
+				steps.push({
+					kind: "reprocess",
+					buyToMelt: true,
+					qty,
+					price: r.buyPriceForMe,
+					short: `${fmtNum(qty)} × ${fmtPrice(r.buyPriceForMe)} · +${fmtIsk(placedMeltGain * qty)} melt${rp.portion > 1 ? ` · batches of ${fmtNum(rp.portion)}` : ""}`,
+					text: `Buy ${fmtNum(qty)} for ${fmtIsk(r.buyPriceForMe)} each (total ${fmtIsk(qty * r.buyPriceForMe)} plus the broker fee), by placing a buy order here. It needs one free order slot.${tickTxtM} Then reprocess them: you get ${outTxt}, worth ${fmtIsk(rp.perUnit * qty)} when sold instantly to existing buy orders, after sales tax and reprocessing tax, at ${fmtPct(rp.yieldPct / 100, 0)} yield, ${fmtIsk(placedMeltGain)} more per unit than the placed buy cost${compTxtM}${sellPays ? ` (selling as-is pays ${fmtIsk(unitNet)} per unit)` : hasSell ? `. Selling as-is does not pay here` : `. No sell order for this item here`}.${taxTxt} (Yield assumes a 50% base: a plain station, or an Upwell structure with no rig counted.)`,
+					list: rp.list.map((m) => ({ ...m, qty: m.qtyPerUnit * qty })),
+					gain: placedMeltGain * qty,
+				});
+				for (const ms of meltSaleSteps(r, steps[steps.length - 1].list, slotOk, tradeCap))
+					if (!(slotDenied && slotDenied.has(slotKeyOf(ms)))) steps.push(ms);
+			} else {
+			qty = meltLad.qty;
+			const lvlTxtM = meltLad.levelsUsed > 1 ? ` Prices paid: ${meltLad.picks.map((p) => `${fmtNum(p.qty)} at ${fmtIsk(p.price)}`).join(", ")}.` : "";
 			steps.push({
 				kind: "reprocess",
 				buyToMelt: true,
+				instant: true,
 				qty,
-				price: r.buyPriceForMe,
-				short: `${fmtNum(qty)} × ${fmtPrice(r.buyPriceForMe)} · +${fmtIsk(meltUnitGain * qty)} melt${rp.portion > 1 ? ` · batches of ${fmtNum(rp.portion)}` : ""}`,
-				text: `Buy ${fmtNum(qty)} for ${fmtIsk(r.buyPriceForMe)} each (total ${fmtIsk(qty * r.buyPriceForMe)}), then reprocess them: you get ${outTxt}, worth ${fmtIsk(rp.perUnit * qty)} after fees and reprocessing tax at ${fmtPct(rp.yieldPct / 100, 0)} yield, ${fmtIsk(meltUnitGain)} more per unit than the buy cost${sellPays ? ` (selling as-is pays ${fmtIsk(unitNet)} per unit)` : hasSell ? `. Selling as-is does not pay here` : `. No sell order for this item here`}.${taxTxt} (Yield assumes a 50% base: a plain station, or an Upwell structure with no rig counted.)`,
+				price: meltLad.avgPrice,
+				instantCost: meltLad.cost,
+				short: `${fmtNum(qty)} × ${fmtPrice(meltLad.avgPrice)} · +${fmtIsk(meltLad.totalGain)} melt${rp.portion > 1 ? ` · batches of ${fmtNum(rp.portion)}` : ""}`,
+				text: `Buy ${fmtNum(qty)} instantly for ${fmtIsk(meltLad.avgPrice)} each on average (total ${fmtIsk(meltLad.cost)}), by taking the cheapest sell orders here first. No broker fee, no order slot.${lvlTxtM}${placedMeltUsable ? ` A placed buy to melt pays ${fmtIsk(placedMeltGain)} per unit; this instant buy pays ${fmtIsk(meltLad.gainPerUnit)} per unit, so it wins.` : ""} Then reprocess them: you get ${outTxt}, worth ${fmtIsk(rp.perUnit * qty)} when sold instantly to existing buy orders, after sales tax and reprocessing tax, at ${fmtPct(rp.yieldPct / 100, 0)} yield, ${fmtIsk(meltUnitGain)} more per unit than the instant buy cost${sellPays ? ` (selling as-is pays ${fmtIsk(unitNet)} per unit)` : hasSell ? `. Selling as-is does not pay here` : `. No sell order for this item here`}.${taxTxt} (Yield assumes a 50% base: a plain station, or an Upwell structure with no rig counted.)`,
 				list: rp.list.map((m) => ({ ...m, qty: m.qtyPerUnit * qty })),
-				gain: meltUnitGain * qty,
+				gain: meltLad.totalGain,
 			});
+			for (const ms of meltSaleSteps(r, steps[steps.length - 1].list, slotOk, tradeCap))
+				if (!(slotDenied && slotDenied.has(slotKeyOf(ms)))) steps.push(ms);
+			}
 		} else if (
 			qty > 0 &&
 			sellPays &&
@@ -4129,29 +4824,54 @@ function buildActions(r) {
 	// join it only when the game asks for more. A new sell order also
 	// needs a free slot. Both are shown when melt pays more; pick one
 	// for a given unit, do not do both with the same unit.
-	if (
-		r.heldHubQty > 0 &&
-		!r.mySellOrders.length &&
-		r.bestSell != null &&
-		sellSlotOk
-	) {
-		const netUnit = r.sellPriceForMe * (1 - r.fees.salesTax - r.fees.broker);
-		// Units whose broker fee the wallet can pay now, also held down by
-		// the shared-wallet split in applyCapitalBudget.
-		let qty =
-			r._sellQtyCap != null
-				? Math.min(r.heldHubQty, r._sellQtyCap)
-				: r.heldHubQty;
-		qty = qtyWithinCash(r, "sell", qty, r.sellPriceForMe, tradeCap);
-		if (qty > 0 && netUnit > 0 && !belowAvg(r, r.sellPriceForMe)) {
-			steps.push({
-				kind: "sell",
-				qty,
-				price: r.sellPriceForMe,
-				text: meltHeld
-					? `Sell ${fmtNum(qty)} you already hold here for ${fmtIsk(r.sellPriceForMe)} each (total ${fmtIsk(qty * r.sellPriceForMe)}), or reprocess the full batches below (${fmtNum(batchQty(r.reprocess.portion, r.heldHubQty))} of your ${fmtNum(r.heldHubQty)}) for ${fmtIsk(r.reprocess.gainHeld * batchQty(r.reprocess.portion, r.heldHubQty))} more. Pick one for a given unit.${r.sellTargetExMe != null ? " One tick below the lowest sell of " + fmtIsk(r.bestSellExMe != null ? r.bestSellExMe : r.sellTargetExMe) + "." : ""}`
-					: `Sell ${fmtNum(qty)} you already hold here for ${fmtIsk(r.sellPriceForMe)} each (total ${fmtIsk(qty * r.sellPriceForMe)}).${r.sellTargetExMe != null ? " One tick below the lowest sell of " + fmtIsk(r.bestSellExMe != null ? r.bestSellExMe : r.sellTargetExMe) + "." : ""}`,
-			});
+	if (r.heldHubQty > 0 && !r.mySellOrders.length) {
+		const placedNetUnit =
+			r.sellKnown && r.sellPriceForMe != null
+				? r.sellPriceForMe * (1 - r.fees.salesTax - r.fees.broker)
+				: null;
+		const instantNetUnit =
+			r.instantSellPrice != null
+				? r.instantSellPrice * (1 - r.fees.salesTax)
+				: null;
+		const instantWin =
+			instantNetUnit != null &&
+			(placedNetUnit == null || instantNetUnit >= placedNetUnit);
+		const depth = r.instantSellDepth ?? r.heldHubQty;
+		if (instantWin && depth > 0) {
+			let qty =
+				r._sellQtyCap != null
+					? Math.min(r.heldHubQty, depth, r._sellQtyCap)
+					: Math.min(r.heldHubQty, depth);
+			qty = qtyWithinCash(r, "sell-instant", qty, r.instantSellPrice, tradeCap);
+			if (qty > 0 && instantNetUnit > 0 && !belowAvg(r, r.instantSellPrice)) {
+				const meltTxt = meltHeld
+					? ` Or reprocess the full batches below (${fmtNum(batchQty(r.reprocess.portion, r.heldHubQty))} of your ${fmtNum(r.heldHubQty)}) for ${fmtIsk(r.reprocess.gainHeld * batchQty(r.reprocess.portion, r.heldHubQty))} more. Pick one for a given unit.`
+					: "";
+				steps.push({
+					kind: "sell",
+					instant: true,
+					qty,
+					price: r.instantSellPrice,
+					text: `Sell ${fmtNum(qty)} you already hold here instantly for ${fmtIsk(r.instantSellPrice)} each (total ${fmtIsk(qty * r.instantSellPrice)}), to the highest buy order here. No broker fee, no order slot. ${placedNetUnit == null ? "No placed sell pays here." : `The placed sell pays ${fmtIsk(placedNetUnit)} per unit; this instant sell pays ${fmtIsk(instantNetUnit)} per unit, so it wins.`} Only buy orders at the best price are used; units past their volume are not sold.${meltTxt}`,
+				});
+			}
+		} else if (r.sellKnown && r.sellPriceForMe != null && sellSlotOk && !(slotDenied && slotDenied.has(slotKeyOf({ kind: "sell" })))) {
+			const netUnit = r.sellPriceForMe * (1 - r.fees.salesTax - r.fees.broker);
+			let qty =
+				r._sellQtyCap != null
+					? Math.min(r.heldHubQty, r._sellQtyCap)
+					: r.heldHubQty;
+			qty = qtyWithinCash(r, "sell", qty, r.sellPriceForMe, tradeCap);
+			if (qty > 0 && netUnit > 0 && !belowAvg(r, r.sellPriceForMe)) {
+				steps.push({
+					kind: "sell",
+					qty,
+					price: r.sellPriceForMe,
+					text: meltHeld
+						? `Sell ${fmtNum(qty)} you already hold here for ${fmtIsk(r.sellPriceForMe)} each (total ${fmtIsk(qty * r.sellPriceForMe)}), or reprocess the full batches below (${fmtNum(batchQty(r.reprocess.portion, r.heldHubQty))} of your ${fmtNum(r.heldHubQty)}) for ${fmtIsk(r.reprocess.gainHeld * batchQty(r.reprocess.portion, r.heldHubQty))} more. Pick one for a given unit.${r.sellTargetExMe != null ? " One tick below the lowest sell of " + fmtIsk(r.bestSellExMe != null ? r.bestSellExMe : r.sellTargetExMe) + "." : ""}`
+						: `Sell ${fmtNum(qty)} you already hold here for ${fmtIsk(r.sellPriceForMe)} each (total ${fmtIsk(qty * r.sellPriceForMe)}).${r.sellTargetExMe != null ? " One tick below the lowest sell of " + fmtIsk(r.bestSellExMe != null ? r.bestSellExMe : r.sellTargetExMe) + "." : ""}`,
+				});
+			}
 		}
 	}
 	if (meltHeld) {
@@ -4163,7 +4883,7 @@ function buildActions(r) {
 			.join(", ");
 		const taxTxt =
 			rp.taxRate > 0
-				? ` Reprocessing tax here: ${fmtPct(rp.taxRate, 2)} of the melt value (${fmtIsk(rp.taxPerUnit)} per unit${rp.taxKnown ? "" : ", estimated from sell prices"}).`
+				? ` Reprocessing tax here: ${fmtPct(rp.taxRate, 2)} of the melt value (${fmtIsk(rp.taxPerUnit)} per unit${rp.taxKnown ? "" : ", estimated from instant buy prices"}).`
 				: state.hubIsUpwell
 					? ` Player-structure reprocessing tax is set by the owner; assumed 0% here.`
 					: "";
@@ -4173,19 +4893,26 @@ function buildActions(r) {
 				qty,
 				price: rp.perUnit,
 				short: `+${fmtIsk(rp.gainHeld * qty)} more`,
-				text: `Reprocess ${fmtNum(qty)} you hold here instead of selling as-is: you get ${outTxt}, worth ${fmtIsk(rp.perUnit * qty)} after fees and reprocessing tax at ${fmtPct(rp.yieldPct / 100, 0)} yield, ${fmtIsk(rp.gainHeld)} more per unit than selling for ${fmtIsk(rp.netPerUnit)} each.${taxTxt} (Yield assumes a 50% base: a plain station, or an Upwell structure with no rig counted.)`,
+				text: `Reprocess ${fmtNum(qty)} you hold here instead of selling as-is: you get ${outTxt}, worth ${fmtIsk(rp.perUnit * qty)} when sold instantly to existing buy orders, after sales tax and reprocessing tax, at ${fmtPct(rp.yieldPct / 100, 0)} yield, ${fmtIsk(rp.gainHeld)} more per unit than selling for ${fmtIsk(rp.netPerUnit)} each.${taxTxt} (Yield assumes a 50% base: a plain station, or an Upwell structure with no rig counted.)`,
 				list: rp.list.map((m) => ({ ...m, qty: m.qtyPerUnit * qty })),
 				gain: rp.gainHeld * qty,
 			});
+		if (qty > 0)
+			for (const ms of meltSaleSteps(r, steps[steps.length - 1].list, slotOk, tradeCap))
+				if (!(slotDenied && slotDenied.has(slotKeyOf(ms)))) steps.push(ms);
 	}
-	// Final guard: no buy or buy-to-melt step may survive bad volume
-	// or an open buy order for this item, even if a budget pass
-	// rebuilt the step. Selling or melting stock you already hold
-	// is not a buy and stays allowed.
+	// Final guard: no placed buy step may survive bad volume or an open
+	// buy order for this item, even if a budget pass rebuilt the step.
+	// Buy-to-melt is instant (fulfils a sell order now): it needs no
+	// steady volume and no buy-order block, so it stays. Selling or
+	// melting stock you already hold is not a buy and stays allowed.
 	if (r.badVolume || hasOpenBuyOrder(r)) {
 		for (let i = steps.length - 1; i >= 0; i--) {
 			const a = steps[i];
-			if (a.kind === "buy" || (a.kind === "reprocess" && a.buyToMelt)) steps.splice(i, 1);
+			if (a.kind === "buy" && !a.instant) steps.splice(i, 1);
+			// A placed buy-to-melt is a placed buy: same blocks apply.
+			// An instant buy-to-melt fills now and stays.
+			if (a.kind === "reprocess" && a.buyToMelt && !a.instant) steps.splice(i, 1);
 		}
 	}
 	for (const o of r.mySellOrders) {
@@ -4216,6 +4943,24 @@ function buildActions(r) {
 			} else if (payableOk(st)) steps.push(st);
 		}
 	}
+	// Slot guard for every rebuild. A step that opens a new order is
+	// shown only if applySlotBudget granted it a free slot (or if the
+	// budget never ran, freeOrderSlots still applies: with no slot
+	// free, no new order shows). This also covers the rerun-time
+	// resurrection in applyCapitalBudget: it rebuilds from caps
+	// alone and would otherwise restore plain BUY / placed sells on
+	// rows whose slot was denied.
+	{
+		const deniedSet = r._slotDeniedSteps || null;
+		for (let i = steps.length - 1; i >= 0; i--) {
+			const a = steps[i];
+			if (a.instant) continue;
+			if ((a.kind === "buy" || (a.kind === "reprocess" && a.buyToMelt) || a.kind === "sell") && actionNeedsSlot(r, a)) {
+				if (deniedSet && deniedSet.has(slotKeyOf(a))) steps.splice(i, 1);
+				else if (!deniedSet && freeSlots <= 0) steps.splice(i, 1);
+			}
+		}
+	}
 	return steps;
 }
 const ACTION_VERB = {
@@ -4228,7 +4973,9 @@ const ACTION_VERB = {
 	wait: "WAIT",
 };
 function actionVerb(a) {
-	if (a && a.kind === "reprocess" && a.buyToMelt) return "BUY THEN REPROCESS";
+	if (a && a.kind === "reprocess" && a.buyToMelt) return a.instant ? "INSTABUY THEN REPROCESS" : "BUY THEN REPROCESS";
+	if (a && a.instant && a.kind === "buy") return "INSTABUY";
+	if (a && a.instant && a.kind === "sell") return "INSTASELL";
 	return ACTION_VERB[a?.kind] || (a?.kind || "").toUpperCase();
 }
 function actionShort(a) {
@@ -4294,12 +5041,12 @@ function emptyRow(text) {
 }
 function makeActionStep(a, r, mode) {
 	const isStatic = a.kind === "wait";
-	const line = el(isStatic ? "div" : "button", "actstep " + a.kind);
+	const line = el(isStatic ? "div" : "button", "actstep " + a.kind + (a.instant ? " instant" : "") + (a.forMaterial ? " mat" : ""));
 	if (!isStatic) {
 		line.type = "button";
 		line.onclick = () => onActionClick(r, a);
 	}
-	line.appendChild(el("span", "actverb " + a.kind, actionVerb(a)));
+	line.appendChild(el("span", "actverb " + a.kind + (a.instant ? " instant" : ""), actionVerb(a)));
 	if (mode === "dlg") {
 		line.appendChild(document.createTextNode(" " + a.text));
 		line.title =
@@ -4314,7 +5061,7 @@ function makeActionStep(a, r, mode) {
 					: "Copy " +
 						fmtPriceCopy(a.price) +
 						" ISK and open " +
-						r.name +
+						(a.forMaterial || r.name) +
 						" in your in-game market window";
 	} else {
 		line.appendChild(el("span", "actdetail", actionShort(a)));
@@ -4331,7 +5078,7 @@ function makeActionStep(a, r, mode) {
 					" — Copy " +
 					fmtPriceCopy(a.price) +
 					" ISK and open " +
-					r.name +
+					(a.forMaterial || r.name) +
 					" in your in-game market window";
 	}
 	line.setAttribute("aria-label", line.title);
@@ -4491,7 +5238,7 @@ async function onActionClick(r, a) {
 				? "Copied what you get back from " + r.name + ": "
 				: "You get back: ") +
 				txt.split("\n").join(", ") +
-				". Sell the materials at this hub after you melt.",
+				". Sell the materials instantly to existing buy orders at this hub after you melt.",
 			9000,
 		);
 		return;
@@ -4502,22 +5249,28 @@ async function onActionClick(r, a) {
 			? a.price
 			: a && a.kind && a.kind.includes("buy")
 				? r.buyBid
-				: r.sellAsk;
+				: r.sellKnown
+					? r.sellAsk
+					: r.bestBuy;
 	const copied = await copyText(fmtPriceCopy(price));
-	const opened = await openMarketDetails(r.typeId);
+	// A melt-sale step is for one material: open that material, and
+	// name it in the messages below.
+	const clickTypeId = a && a.matTypeId != null ? a.matTypeId : r.typeId;
+	const clickName = a && a.forMaterial ? a.forMaterial : r.name;
+	const opened = await openMarketDetails(clickTypeId);
 	if (opened.ok) {
 		toast(
 			(copied
-				? "Copied " + fmtPriceCopy(price) + " ISK for " + r.name + ". "
+				? "Copied " + fmtPriceCopy(price) + " ISK for " + clickName + ". "
 				: "") +
 				"Opened " +
-				r.name +
+				clickName +
 				" in your in-game market window.",
 		);
 	} else if (opened.reason === "no-scope") {
 		toast(
 			(copied
-				? "Copied " + fmtPriceCopy(price) + " ISK for " + r.name + ". "
+				? "Copied " + fmtPriceCopy(price) + " ISK for " + clickName + ". "
 				: "Price: " + fmtPriceCopy(price) + " ISK. ") +
 				"To open the market window from here, re-connect with scope esi-ui.open_window.v1. Or open the market in game.",
 			9000,
@@ -4525,7 +5278,7 @@ async function onActionClick(r, a) {
 	} else if (opened.reason === "no-login") {
 		toast(
 			(copied
-				? "Copied " + fmtPriceCopy(price) + " ISK for " + r.name + ". "
+				? "Copied " + fmtPriceCopy(price) + " ISK for " + clickName + ". "
 				: "Price: " + fmtPriceCopy(price) + " ISK. ") +
 				"Connect with a token to open it in your in-game market window.",
 			9000,
@@ -4533,7 +5286,7 @@ async function onActionClick(r, a) {
 	} else {
 		toast(
 			(copied
-				? "Copied " + fmtPriceCopy(price) + " ISK for " + r.name + ". "
+				? "Copied " + fmtPriceCopy(price) + " ISK for " + clickName + ". "
 				: "Price: " + fmtPriceCopy(price) + " ISK. ") +
 				"Could not open the in-game market window (" +
 				((opened.error && (opened.error.status || opened.error.message)) ||
@@ -4561,7 +5314,9 @@ function showDetail(r) {
 		(a) => a.type_id === r.typeId,
 	);
 	const buyCostUnit = r.buyBid * (1 + fees.broker);
-	const sellFeesUnit = r.sellAsk * (fees.salesTax + fees.broker);
+	const sellFeesUnit = r.sellKnown
+		? r.sellAsk * (fees.salesTax + fees.broker)
+		: null;
 	const relistCost = (amt) =>
 		Math.max(fees.brokerMinIsk, amt * fees.broker * (1 - fees.relistDiscount));
 
@@ -4601,11 +5356,11 @@ function showDetail(r) {
 		if (!myOrders.length) addLi(["No open order of yours on this item."]);
 		for (const o of myOrders) {
 			const nodes = [
-				`${o.is_buy_order ? "BUY" : "SELL"} ${fmtIsk(o.price)} × ${fmtNum(o.volume_remain)} — issued ${o.issued.slice(0, 10)} (${Math.round(daysOld(o.issued))}d ago). Suggested: ${o.is_buy_order ? (aboveAvg(r, r.buyBid) ? "— (above the average price)" : buyFarBelowAvg(r, r.buyBid) ? "— (far below the average price)" : fmtIsk(r.buyBid)) : belowAvg(r, r.sellAsk) ? "— (below the average price)" : fmtIsk(r.sellAsk)}.`,
+				`${o.is_buy_order ? "BUY" : "SELL"} ${fmtIsk(o.price)} × ${fmtNum(o.volume_remain)} — issued ${o.issued.slice(0, 10)} (${Math.round(daysOld(o.issued))}d ago). Suggested: ${o.is_buy_order ? (aboveAvg(r, r.buyBid) ? "— (above the average price)" : buyFarBelowAvg(r, r.buyBid) ? "— (far below the average price)" : fmtIsk(r.buyBid)) : !r.sellKnown ? (r.junkSell ? "— (only a junk sell order)" : "— (no usable sell order)") : belowAvg(r, r.sellAsk) ? "— (below the average price)" : fmtIsk(r.sellAsk)}.`,
 			];
 			if (o.is_buy_order && o.price < r.buyBid)
 				nodes.push(" ", el("span", "neg", "You're undercut — raise or wait."));
-			if (!o.is_buy_order && o.price > r.sellAsk)
+			if (!o.is_buy_order && r.sellKnown && o.price > r.sellAsk)
 				nodes.push(
 					" ",
 					el("span", "neg", "You're overpriced — undercut to win sales."),
@@ -4666,23 +5421,40 @@ function showDetail(r) {
 		n.textContent = text;
 		n.className = cls || "";
 	};
-	set("dlgBestBuy", fmtIsk(r.bestBuy));
+	set(
+		"dlgBestBuy",
+		r.junkBuy
+			? fmtIsk(r.bestBuy) + " (junk buy order, not used)"
+			: fmtIsk(r.bestBuy),
+	);
 	set(
 		"dlgBuyBid",
 		aboveAvg(r, r.buyBid)
 			? "— (above the average price)"
 			: buyFarBelowAvg(r, r.buyBid)
 				? "— (far below the average price)"
-				: fmtIsk(r.buyBid),
+				: fmtIsk(r.buyBid) +
+					((r.instantBuyPrice != null && r.instantBuyPrice < r.buyBid * (1 + fees.broker)) ? " (instant buy here: " + fmtIsk(r.instantBuyPrice) + ", no broker fee)" : ""),
 	);
-	set("dlgBestSell", r.bestSell == null ? "no sell order" : fmtIsk(r.bestSell));
 	set(
-		"dlgSellAsk",
+		"dlgBestSell",
 		r.bestSell == null
 			? "no sell order"
+			: r.junkSell
+				? fmtIsk(r.bestSell) + " (junk sell order, not used)"
+				: fmtIsk(r.bestSell),
+	);
+	set(
+		"dlgSellAsk",
+		!r.sellKnown
+			? r.instantSellPrice != null
+				? fmtIsk(r.instantSellPrice) + " (instant sell to the best buy)"
+				: r.junkSell
+					? "— (only a junk sell order)"
+					: "no sell order"
 			: belowAvg(r, r.sellAsk)
-				? "— (below the average price)"
-				: fmtIsk(r.sellAsk),
+				? (r.instantSellPrice != null ? fmtIsk(r.instantSellPrice) + " (instant sell to the best buy)" : "— (below the average price)")
+				: (r.instantSellPrice != null && r.instantSellPrice * (1 - fees.salesTax) >= r.sellAsk * (1 - fees.salesTax - fees.broker) ? fmtIsk(r.instantSellPrice) + " (instant sell to the best buy)" : fmtIsk(r.sellAsk)),
 	);
 	set("dlgProfitUnit", fmtIsk(r.profitUnit), r.profitUnit >= 0 ? "pos" : "neg");
 	set("dlgMargin", fmtPct(r.margin, 2));
@@ -4717,7 +5489,7 @@ function showDetail(r) {
 		set(
 			"dlgMeltTax",
 			r.reprocess.taxRate > 0
-				? `${fmtIsk(r.reprocess.taxPerUnit)} (${fmtPct(r.reprocess.taxRate, 2)}${r.reprocess.taxKnown ? "" : ", from sell prices"})`
+				? `${fmtIsk(r.reprocess.taxPerUnit)} (${fmtPct(r.reprocess.taxRate, 2)}${r.reprocess.taxKnown ? "" : ", from instant buy prices"})`
 				: state.hubIsUpwell
 					? "owner-set; assumed 0%"
 					: fmtIsk(0),
@@ -4735,8 +5507,15 @@ function showDetail(r) {
 		);
 		set(
 			"dlgMeltGainBuy",
-			fmtIsk(r.reprocess.gainBuy),
-			r.reprocess.gainBuy >= 0 ? "pos" : "neg",
+			r.reprocess.gainBuy == null
+				? "—"
+				: fmtIsk(r.reprocess.gainBuy) +
+					(r.reprocess.bestMeltInstant ? " (instant buy)" : " (placed buy)"),
+			r.reprocess.gainBuy == null
+				? ""
+				: r.reprocess.gainBuy >= 0
+					? "pos"
+					: "neg",
 		);
 	}
 
@@ -4745,10 +5524,10 @@ function showDetail(r) {
 	set("dlgBuyCost", fmtIsk(buyCostUnit));
 	set("dlgSellFees", fmtIsk(sellFeesUnit));
 	$("dlgRelistLabel").textContent =
-		`Relist a ${r.bestSell == null ? "—" : fmtIsk(r.sellAsk) + " order"}`;
+		`Relist a ${!r.sellKnown ? "—" : fmtIsk(r.sellAsk) + " order"}`;
 	set(
 		"dlgRelist",
-		`≈ ${r.bestSell == null ? "no sell order" : belowAvg(r, r.sellAsk) ? "— (below the average price)" : fmtIsk(relistCost(r.sellAsk))} (−${fmtPct(fees.relistDiscount, 0)} relist discount, ABR ${fees.abrLvl})`,
+		`≈ ${!r.sellKnown ? "no sell order" : belowAvg(r, r.sellAsk) ? "— (below the average price)" : fmtIsk(relistCost(r.sellAsk))} (−${fmtPct(fees.relistDiscount, 0)} relist discount, ABR ${fees.abrLvl})`,
 	);
 	set("dlgBreakEven", fmtIsk(buyCostUnit / (1 - fees.salesTax - fees.broker)));
 	$("dlgFeeNote").textContent =
