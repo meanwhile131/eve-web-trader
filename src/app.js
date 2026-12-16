@@ -1932,15 +1932,18 @@ function isExtremeSpread(buyBid, sellAsk, refMedian) {
 	return true;
 }
 /* No margin, volume, ISK/day, spread or capital cut is made. Every item
-   with an action you can do now is listed, buy-to-melt first, then melt
-   or sell of stock you hold, which frees capital, then best ISK/day (the
-   default sort) — except for your free order slots: only as many new
-   orders are suggested as you have free slots, and a placed buy wins
-   a slot over a new sell of held stock (see applySlotBudget). An
-   instant buy-to-melt fulfills an existing sell order, so it needs no
-   slot. A held-stock melt needs no slot. Reprice and cancel
-   steps need no new slot, so they are always shown. */
-function renderListInfo(count) {
+   with an action you can do now is listed, cancels first (freeing a slot
+   or escrow before new orders), then buy-to-melt, then melt or sell of
+   stock you hold, which frees capital, then best ISK/day (the default
+   sort) — except for your order slots: new placed orders use the slots
+   free now, slots freed by cancelling losing/dead buy orders, and slots
+   freed by cancelling an existing buy order that is expected to make less
+   ISK/day than the new buy order (see applySlotBudget). A placed buy wins
+   a slot over a new sell of held stock. An instant buy-to-melt fulfills
+   an existing sell order, so it needs no slot. A held-stock melt needs no
+   slot. Reprice and cancel steps need no new slot, so they are always
+   shown. */
+function renderListInfo(count, rows) {
 	const t = $("autoFilterText");
 	if (!t) return;
 	if (!count) {
@@ -1948,11 +1951,22 @@ function renderListInfo(count) {
 		return;
 	}
 	const free = freeOrderSlots();
+	const replaced = rows
+		? rows.reduce(
+				(n, r) =>
+					n + (r._replacementCancels ? r._replacementCancels.size : 0),
+				0,
+			)
+		: 0;
 	const slotText =
 		free == null
 			? ""
-			: ` New placed buys win free slots over new sells; ${free} free slot${free === 1 ? "" : "s"} now. The plan grants placed orders only within the slots free now, so cancel first does not add a slot to this plan. Instant buy-to-melt needs no slot.`;
-	t.textContent = `All ${count} item(s) with an action you can do now within your free slots (instant buy-to-melt needs none) and your wallet. Order: buy-to-melt first, then melt or sell of stock you hold, then best ISK/day. Placed buys use only the wallet left after buy-to-melt and held stock, and new placed trades keep back cash for repricing fees.${slotText}`;
+			: ` New placed buys win slots over new sells; ${free} free slot${free === 1 ? "" : "s"} now.` +
+				(replaced > 0
+					? ` The plan cancels ${replaced} existing buy order${replaced === 1 ? "" : "s"} expected to make less ISK/day to free ${replaced === 1 ? "a slot" : "slots"} for the new order${replaced === 1 ? "" : "s"} shown: cancel first, then place the new order${replaced === 1 ? "" : "s"} (cancelling returns the escrowed ISK, not stock).`
+					: " When no slot is free, the plan may still suggest cancelling an existing buy order if the new order is expected to make more ISK/day.") +
+				" Instant buy-to-melt needs no slot.";
+	t.textContent = `All ${count} item(s) with an action you can do now within your order slots (instant buy-to-melt needs none) and your wallet. Order: cancels first (so new orders can use the freed slot and ISK), then buy-to-melt, then melt or sell of stock you hold, then best ISK/day. Placed buys use only the wallet left after buy-to-melt and held stock, and new placed trades keep back cash for repricing fees.${slotText}`;
 }
 function prefilterCandidates(byType) {
 	const fees = feesFor(state.hubIsUpwell);
@@ -2850,11 +2864,16 @@ function hasOpenBuyOrder(r) {
    and by the quantity you actually plan to trade. This replaces the
    old profit x whole-market-volume estimate, which assumed every
    sale in the market was yours. */
-function expectedUnitsPerDay(r) {
+function expectedUnitsPerDay(r, planQty) {
 	const steady = Math.max(0, r.steadyVol != null ? r.steadyVol : r.volDay || 0);
 	if (!(steady > 0)) return 0;
 	const ahead = r.queueAhead || 0;
-	const planQty = r.heldHubQty > 0 ? r.heldHubQty : r.buyQtyPlan || 0;
+	const qty =
+		planQty != null
+			? planQty
+			: r.heldHubQty > 0
+				? r.heldHubQty
+				: r.buyQtyPlan || 0;
 	const afterQueue = Math.max(0, steady - ahead);
 	// If the queue ahead exceeds one steady day, you still get some
 	// sales once it clears and on later days; take a quarter share of
@@ -2863,7 +2882,7 @@ function expectedUnitsPerDay(r) {
 	// An instant sell fills the buy orders at the best price now: only
 	// the volume resting there can go at that price, so cap the units.
 	const cap = r.instantSellCap != null ? r.instantSellCap : Infinity;
-	return planQty > 0 ? Math.min(share, planQty, cap) : Math.min(share, cap);
+	return qty > 0 ? Math.min(share, qty, cap) : Math.min(share, cap);
 }
 function buildRows(byType, hist) {
 	if (!state.hasAuth || state.docked !== true) return []; // no connected character docked here: no action you can perform
@@ -2874,6 +2893,14 @@ function buildRows(byType, hist) {
 	// reprice steps inside applyCapitalBudget / buildActions.
 	const tradeCapPool = Math.max(0, capPool - repriceReserve(fees, capPool));
 	const myOpenTypes = new Set(state.openOrders.map((o) => o.type_id));
+	// Types currently held (assets/corp assets), not merely traded in the
+	// past: transaction history still feeds myTypes for names, but it must
+	// not keep the "you hold" badge on an item you no longer own.
+	const ownedTypes = new Set();
+	if (state.hasAuth) {
+		for (const a of state.assets || []) ownedTypes.add(a.type_id);
+		for (const a of state.corpAssets || []) ownedTypes.add(a.type_id);
+	}
 	// Held quantities and your open orders grouped once, not rescanned
 	// per candidate type (before: one full scan of your assets and one
 	// of your orders per type, on every rebuild between history batches).
@@ -2946,7 +2973,7 @@ function buildRows(byType, hist) {
 						: (bestBuy + bestSell) / 2;
 		const competition = book.buys.length + book.sells.length;
 		const mine = myOpenTypes.has(tid);
-		const held = state.hasAuth && state.myTypes.has(tid);
+		const held = state.hasAuth && ownedTypes.has(tid);
 		// --- actual-action data: your orders/stock at this hub, and the price
 		//     you must beat is the best competitor price (not your own order) ---
 		const myGroup = state.hasAuth ? myOrdersByType.get(tid) : null;
@@ -3220,7 +3247,7 @@ function buildRows(byType, hist) {
 						instSellNetUnitRow == null ? -Infinity : instSellNetUnitRow,
 					);
 		let instantSellCap = null;
-		if (bestSellNetUnit != null && !heldHubQty) {
+		if (bestSellNetUnit != null) {
 			const bestFlip = bestSellNetUnit - placedBuyUnitCost;
 			if (bestFlip > row.profitUnit) {
 				row.profitUnit = bestFlip;
@@ -3241,8 +3268,12 @@ function buildRows(byType, hist) {
 		// plan for its side: for a flip, the better of placed and instant
 		// on each side; for held stock, the better sell (see heldBase).
 		// With no sell order and no instant sell there is no sell queue
-		// (0 = nothing ahead).
+		// (0 = nothing ahead). Holding stock does not hide a profitable
+		// fresh-buy plan: when buying pays, rank on that buy plan; only
+		// fall back to the held-stock plan when no buy pays.
+		const badVolume = hasBadVolumeForBuy({ steadyVol, activeDays30 });
 		const heldPlan = heldHubQty > 0;
+		const useBuyPlan = !heldPlan || (row.profitUnit > 0 && !mySellOrders.length);
 		const instSellNetUnitHeld =
 			instantSellPrice == null
 				? null
@@ -3252,22 +3283,29 @@ function buildRows(byType, hist) {
 			heldPlan &&
 			instSellNetUnitHeld != null &&
 			(placedSellNetUnitHeld == null || instSellNetUnitHeld >= placedSellNetUnitHeld);
-		row.instantSellCap = heldInstantWins ? instantSellDepth : instantSellCap;
+		row.instantSellCap = useBuyPlan
+			? instantSellCap
+			: heldInstantWins
+				? instantSellDepth
+				: null;
 		// Fresh buy whose best plan is an instant melt fills now too:
 		// no buy queue. The placed flip still waits in queue.
 		const freshInstantMeltWins =
-			!heldPlan &&
+			useBuyPlan &&
 			row.reprocess &&
 			row.reprocess.bestMeltInstant &&
 			row.reprocess.gainBuy > 0;
-		row.queueAhead = heldInstantWins || freshInstantMeltWins
-			? 0 // instant sell: fills now, no queue
-			: heldPlan && sellPriceForMe != null
-				? queueAheadOf(book.sells, false, sellPriceForMe, mySellIds)
-				: heldPlan
-					? 0
-					: queueAheadOf(book.buys, true, buyPriceForMe, myBuyIds);
-		row.expectedUnitsDay = expectedUnitsPerDay(row);
+		row.queueAhead = useBuyPlan
+			? freshInstantMeltWins
+				? 0 // instant buy: fills now, no queue
+				: queueAheadOf(book.buys, true, buyPriceForMe, myBuyIds)
+			: heldInstantWins
+				? 0 // instant sell: fills now, no queue
+				: heldPlan && sellPriceForMe != null
+					? queueAheadOf(book.sells, false, sellPriceForMe, mySellIds)
+					: 0;
+		const rankPlanQty = useBuyPlan ? row.buyQtyPlan || 0 : heldHubQty;
+		row.expectedUnitsDay = expectedUnitsPerDay(row, rankPlanQty);
 		row.iskPerDay = row.profitUnit * row.expectedUnitsDay;
 		// Steady-volume preference: scale expected profit by the score
 		// (0.5..1), so a bursty item with the same mean volume ranks
@@ -3275,18 +3313,18 @@ function buildRows(byType, hist) {
 		// outright in buildActions (see hasBadVolumeForBuy).
 		row.score = row.iskPerDay * (0.5 + 0.5 * steadyScore);
 		// ISK tied up: planned buy cost, or held stock at buy cost.
-		const planQtyForCapital = heldPlan
-			? heldHubQty
-			: Math.max(1, row.buyQtyPlan || 1);
+		const planQtyForCapital = useBuyPlan
+			? Math.max(1, row.buyQtyPlan || 1)
+			: heldHubQty;
 		row.capital = buyCost * planQtyForCapital;
 		row.profitPerCapital =
 			row.capital > 0 ? row.iskPerDay / row.capital : 0;
 		// Days to clear the planned quantity at the steady daily rate.
-		const clearQty = heldPlan ? heldHubQty : row.buyQtyPlan || 0;
+		const clearQty = useBuyPlan ? row.buyQtyPlan || 0 : heldHubQty;
 		row.daysToSell =
 			clearQty > 0 && steadyVol > 0 ? clearQty / steadyVol : Infinity;
 		row.slowStock = row.daysToSell > 7;
-		row.badVolume = hasBadVolumeForBuy(row);
+		row.badVolume = badVolume;
 		// Profit after one likely reprice. Flag only; never hide a row
 		// for this. A sell reprice costs the relist fee on the sell
 		// value; use the broker rate net of the relist discount.
@@ -3297,20 +3335,23 @@ function buildRows(byType, hist) {
 		row.profitAfterReprice = row.profitUnit - relistPerUnit;
 		row.thinProfit =
 			row.profitUnit > 0 && row.profitAfterReprice <= 0;
-		const rowSteps = buildActions(row);
+		// Discover slot-needing steps even when no slot is free now: the
+		// slot budget can free one by cancelling a less profitable order.
+		const rowSteps = buildActions(row, { discoverSlots: true });
 		row.actionText = rowSteps.map((a) => `${a.text}`).join(" Then: ");
 		row.wideSpread = junkSell || isExtremeSpread(buyBid, sellAsk, hs.refMedian); // flagged, not hidden
-		// No margin floor, no spread cut, no capital-per-item cut: a row is
-		// dropped only when buildActions() finds no step you can do now for
-		// it (a buy must pay after your fees and be affordable for 1 unit,
-		// a sell needs stock here, a reprice/cancel needs your own order).
-		if (!rowSteps.length) continue; // only actions you can actually perform now
+		// Keep rows that own an open order even if they have no action yet:
+		// the slot budget may suggest cancelling that order for a better one.
+		if (!rowSteps.length && !row.myBuyOrders.length && !row.mySellOrders.length)
+			continue;
 		rows.push(row);
 	}
-	applySlotBudget(rows); // new placed orders only up to your free slots, placed buys first
+	applySlotBudget(rows); // place new orders within free slots, cancelling lower-ISK/day orders when needed
 	applyCapitalBudget(rows); // steps only up to your wallet balance, buy-to-melt then held stock then buys
-	// Default order is buy-to-melt first, then melt or sell of stock you
-	// hold, then best ISK/day: the user can still re-sort by any column.
+	pruneOrphanReplacementCancels(rows); // keep a cancel only if its replacement order still fits the wallet
+	// Default order is cancels first (freeing a slot/escrow before new
+	// orders), then buy-to-melt, then melt or sell of stock you hold,
+	// then best ISK/day: the user can still re-sort by any column.
 	const ranks = new Map(rows.map((r) => [r, rowStepRank(r)]));
 	rows.sort((a, b) => {
 		const av = a[state.sortKey],
@@ -3326,7 +3367,7 @@ function buildRows(byType, hist) {
 			);
 		return keyCmp || ranks.get(a) - ranks.get(b) || b.iskPerDay - a.iskPerDay;
 	});
-	renderListInfo(rows.length);
+	renderListInfo(rows.length, rows);
 	return rows;
 }
 function trendOf(h) {
@@ -4001,11 +4042,18 @@ function stepPriority(a) {
 	if (k === "reprocess" && a.buyToMelt) return 0; // buy only to reprocess it: shown first
 	return STEP_PRIORITY[k] ?? 4;
 }
-/* Best (earliest) step priority a row offers now; 6 when it offers none. */
+/* Plan/display order for rows, used by the default sort and by the
+   default order of the action list. A CANCEL is done first: it frees
+   the order slot (or escrow) a new order later in the list may use.
+   Then buy-to-melt, melt or sell stock you hold, reprices, and buys
+   last. A WAIT step keeps the priority of the step it is waiting to
+   become (a WAIT cancel is not doable yet, so it does not jump ahead). */
 function rowStepRank(r) {
 	const steps = buildActions(r);
 	if (!steps.length) return 6;
-	return Math.min(...steps.map(stepPriority));
+	return Math.min(
+		...steps.map((a) => (a.kind === "cancel" ? -1 : stepPriority(a))),
+	);
 }
 function sellFirstCmp(a, b, ranks) {
 	const ra = ranks ? ranks.get(a) : rowStepRank(a);
@@ -4174,49 +4222,169 @@ function actionNeedsSlot(r, a) {
 	}
 	return false;
 }
-/* Give your free slots to new placed orders, placed buys first: a
+/* Stable key for a new-order step, used by applySlotBudget to grant or
+   deny it and to match a replacement cancel with the step that used its
+   freed slot after the capital budget runs. */
+function slotStepKey(r, a) {
+	return (
+		r.typeId +
+		":" +
+		a.kind +
+		":" +
+		(a.orderId ?? "") +
+		(a.matTypeId != null ? ":m" + a.matTypeId : "") +
+		(a.instant ? ":i" : "")
+	);
+}
+/* Give your order slots to new placed orders, placed buys first: a
    fresh placed buy wins a slot over a new sell of stock you hold.
-   An instant buy-to-melt fulfils an existing sell order and needs
-   no slot at all. A held-stock melt needs no slot. Within the same kind the
-   best ISK/day wins. Rows past the limit lose only their new-order
-   steps: a row with a reprice or cancel step stays, a row with nothing
-   left is dropped. Rows keep their result in slotGranted, so the detail
-   view (which calls buildActions again) shows the
-   same steps. */
+   Slots free now are used first. Next, slots freed by cancelling buy
+   orders that already must be cancelled (losing or dead) count as
+   available, provided the cancel can be done now (no operation delay).
+   When those are not enough, the plan may cancel one more existing buy
+   order for a new order that is expected to make more ISK/day than that
+   order does. The cancel is shown on the existing order's row and the
+   new order is granted the freed slot only in the same plan: cancel
+   first, then place the new order. Sell orders are never cancelled just
+   to free a slot: the game returns the item to your hangar, and the
+   freed slot goes to the new order, leaving that stock with no slot to
+   relist. Material sell orders never take a slot this way either; they
+   use free/freed slots or fall back to an instant sale. Within the same
+   kind the best score wins. Rows past the limit lose only their
+   new-order steps: a row with a reprice or cancel step stays, a row
+   with nothing left is dropped. Rows keep their result in slotGranted
+   and _slotDeniedSteps, so the detail view (which calls buildActions
+   again) shows the same steps. */
 function applySlotBudget(rows) {
-	// Use the slots free now, the same count the header shows.
-	// Slots freed by a planned cancel are not spent here: the new
-	// order is not open yet. Each new order takes one slot on its own:
-	// a row can need several (a buy plus placed sells for the melt
-	// materials), and a row grant of one would show them all.
 	const free = freeOrderSlots();
 	if (free == null) return;
-	for (const r of rows) r.slotGranted = true;
-	const denied = new Set();
-	{ // free may be 0: then every candidate is denied
-		// Rank every new-order step, best first: placed buys win over
-		// new sells (step priority), then best score. Grant the first
-		// free steps. The rest are denied by key, so buildActions
-		// drops only those steps and keeps the row's other steps.
-		const cands = [];
-		for (const r of rows) {
-			for (const a of buildActions(r)) {
-				if (!actionNeedsSlot(r, a)) continue;
-				const slotPrio = a.kind === "buy" && !a.instant ? 0 : a.kind === "reprocess" && a.buyToMelt && !a.instant ? 0 : stepPriority(a);
-				cands.push({ r, a, key: r.typeId + ":" + a.kind + ":" + (a.orderId ?? "") + (a.matTypeId != null ? ":m" + a.matTypeId : "") + (a.instant ? ":i" : ""), prio: slotPrio });
-			}
+	for (const r of rows) {
+		r.slotGranted = true;
+		r._slotDeniedSteps = null;
+		r._slotBudgeted = true;
+		r._replacementCancels = null;
+	}
+	if (!rows.length) return;
+	// Existing hub buy orders: split into ones this plan already cancels
+	// now (losing/dead buys, which free their slot without a special
+	// reason) and profitable-looking ones sorted by what they make per
+	// day, cheapest first, as replacement candidates. Only buy orders
+	// qualify: cancelling a sell order returns stock to the hangar with
+	// no slot left to sell it again.
+	const existing = [];
+	for (const r of rows) {
+		for (const o of r.myBuyOrders || []) {
+			const waitMs = operationWaitMs(o);
+			const info = buyOrderCancelInfo(r, o);
+			const autoCancel = info.loses || isDeadBuyOrder(o);
+			existing.push({
+				r,
+				o,
+				isBuy: true,
+				autoCancel,
+				immediate: waitMs <= 0,
+				value: existingOrderIskPerDay(r, o),
+			});
 		}
-		cands.sort(
+	}
+	const autoFreed = existing.filter((e) => e.autoCancel && e.immediate).length;
+	const totalSlots = orderSlots();
+	const openAfterAuto = Math.max(0, state.openOrders.length - autoFreed);
+	let available =
+		totalSlots == null ? free : Math.max(0, totalSlots - openAfterAuto);
+	const victims = existing
+		.filter((e) => e.immediate && !e.autoCancel)
+		.sort(
+			(a, b) =>
+				a.value - b.value || (a.o.order_id || 0) - (b.o.order_id || 0),
+		);
+	for (const e of victims) e.used = false;
+
+	const denied = new Set();
+	// Rank every new-order step, best first: placed buys win over new
+	// sells (step priority), then best score. Grant the first available
+	// slots; for the rest, cancel a lower-ISK/day existing order only
+	// when the new row's expected ISK/day is strictly higher.
+	const cands = [];
+	for (const r of rows) {
+		for (const a of buildActions(r, { discoverSlots: true })) {
+			if (!actionNeedsSlot(r, a)) continue;
+			const slotPrio =
+				a.kind === "buy" && !a.instant
+					? 0
+					: a.kind === "reprocess" && a.buyToMelt && !a.instant
+						? 0
+						: stepPriority(a);
+			cands.push({
+				r,
+				a,
+				key: slotStepKey(r, a),
+				prio: slotPrio,
+				canReplace: !a.forMaterial,
+			});
+		}
+	}
+	cands.sort(
+		(x, y) =>
+			x.prio - y.prio ||
+			(y.r.score != null ? y.r.score : y.r.iskPerDay) -
+				(x.r.score != null ? x.r.score : x.r.iskPerDay) ||
+			(y.r.profitPerCapital || 0) - (x.r.profitPerCapital || 0) ||
+			y.r.iskPerDay - x.r.iskPerDay ||
+			y.r.profitUnit - x.r.profitUnit,
+	);
+	// Free/freed slots go to the best-ranked steps first. For the rest,
+	// group by slot priority (placed buys still win over new sells) and
+	// take the highest ISK/day first against the cheapest existing order.
+	// That maximizes the ISK/day gained from the cancellations: a
+	// higher-ISK/day new order never loses its victim to a lower one.
+	let next = 0;
+	while (available > 0 && next < cands.length) {
+		available--;
+		next++;
+	}
+	const byPriority = new Map();
+	for (let i = next; i < cands.length; i++) {
+		const c = cands[i];
+		let group = byPriority.get(c.prio);
+		if (!group) byPriority.set(c.prio, (group = []));
+		group.push(c);
+	}
+	for (const prio of [...byPriority.keys()].sort((a, b) => a - b)) {
+		const group = byPriority.get(prio).sort(
 			(x, y) =>
-				x.prio - y.prio ||
+				(y.r.iskPerDay || 0) - (x.r.iskPerDay || 0) ||
 				(y.r.score != null ? y.r.score : y.r.iskPerDay) -
 					(x.r.score != null ? x.r.score : x.r.iskPerDay) ||
 				(y.r.profitPerCapital || 0) - (x.r.profitPerCapital || 0) ||
-				y.r.iskPerDay - x.r.iskPerDay ||
-				y.r.profitUnit - x.r.profitUnit,
+				(y.r.profitUnit || 0) - (x.r.profitUnit || 0),
 		);
-		// Grant floor 0: no new order appears when no slot is free.
-		for (let i = Math.max(0, free); i < cands.length; i++) denied.add(cands[i].key);
+		const replacedRows = new Set();
+		for (const c of group) {
+			const newValue = c.r.iskPerDay || 0;
+			const victim = victims.find((v) => !v.used) || null;
+			if (
+				!c.canReplace ||
+				newValue <= 0 ||
+				replacedRows.has(c.r) ||
+				!(victim && victim.value < newValue)
+			) {
+				denied.add(c.key);
+				continue;
+			}
+			victim.used = true;
+			replacedRows.add(c.r);
+			if (!victim.r._replacementCancels)
+				victim.r._replacementCancels = new Map();
+			victim.r._replacementCancels.set(victim.o.order_id, {
+				newName: c.r.name,
+				newTypeId: c.r.typeId,
+				newIskPerDay: newValue,
+				oldIskPerDay: victim.value,
+				targetRow: c.r,
+				targetKey: c.key,
+			});
+		}
 	}
 	for (const r of rows) {
 		// Per-row keys: the same step shape on two rows must not deny
@@ -4227,14 +4395,54 @@ function applySlotBudget(rows) {
 		);
 		r._slotDeniedSteps = mine.size ? mine : null;
 		const buyDenied = mine.has(r.typeId + ":buy:");
-		const meltDenied = mine.has(r.typeId + ":reprocess:");
-		r.slotGranted = !(buyDenied || meltDenied || (free === 0 && mine.size > 0));
+		const meltDenied = [...mine].some((k) =>
+			k.startsWith(r.typeId + ":reprocess:"),
+		);
+		r.slotGranted = !(buyDenied || meltDenied);
 		r.actionText = buildActions(r)
 			.map((a) => `${a.text}`)
 			.join(" Then: ");
 	}
 	for (let i = rows.length - 1; i >= 0; i--)
 		if (!buildActions(rows[i]).length) rows.splice(i, 1);
+}
+/* The slot budget runs before the wallet budget. If a replacement new
+   order is later shrunk to zero or dropped because the wallet cannot
+   fund it, its cancel must not stay: cancelling the old order for a new
+   order that is no longer in the plan would only lose the old order.
+   Check each replacement against the final actions and drop the cancel
+   mapping when the target step did not survive. */
+function pruneOrphanReplacementCancels(rows) {
+	const live = new Set(rows);
+	let changed = false;
+	for (const r of rows) {
+		if (!r._replacementCancels) continue;
+		let rowChanged = false;
+		for (const [orderId, repl] of [...r._replacementCancels]) {
+			const target = repl.targetRow;
+			const stillThere =
+				live.has(target) &&
+				buildActions(target).some(
+					(a) =>
+						actionNeedsSlot(target, a) &&
+						slotStepKey(target, a) === repl.targetKey,
+				);
+			if (!stillThere) {
+				r._replacementCancels.delete(orderId);
+				rowChanged = true;
+				changed = true;
+			}
+		}
+		if (r._replacementCancels && !r._replacementCancels.size)
+			r._replacementCancels = null;
+		if (rowChanged)
+			r.actionText = buildActions(r)
+				.map((a) => `${a.text}`)
+				.join(" Then: ");
+	}
+	if (changed)
+		for (let i = rows.length - 1; i >= 0; i--)
+			if (!buildActions(rows[i]).length) rows.splice(i, 1);
 }
 /* Operation delay: an order can be changed or cancelled only 5 minutes
    after you place or change it (the in-game "Operation Delay" dialog).
@@ -4301,6 +4509,91 @@ function isDeadBuyOrder(o) {
 	if (!o || !o.is_buy_order) return false;
 	if ((o.volume_total | 0) !== (o.volume_remain | 0)) return false; // filled at least once
 	return daysOld(o.issued) >= DEAD_ORDER_DAYS;
+}
+/* Economics of an existing buy order: the same sell/melt test
+   buildActions uses to decide a buy order must be cancelled, returned
+   with the per-unit net so both callers agree. The broker fee paid when
+   the order was placed is sunk: cancelling does not refund it, and
+   keeping the order does not pay it again. Compare the future exit
+   against the escrow at o.price, which is what cancelling returns. */
+function buyOrderCancelInfo(r, o) {
+	const escrowPerUnit = o.price;
+	const instSellNet =
+		r.instantSellPrice != null
+			? r.instantSellPrice * (1 - r.fees.salesTax)
+			: null;
+	const placedSellNet = r.sellKnown
+		? r.sellPriceForMe * (1 - r.fees.salesTax - r.fees.broker)
+		: null;
+	const net =
+		placedSellNet == null && instSellNet == null
+			? -Infinity
+			: Math.max(
+					placedSellNet == null ? -Infinity : placedSellNet,
+					instSellNet == null ? -Infinity : instSellNet,
+				) - escrowPerUnit;
+	const meltNet =
+		r.reprocess && r.reprocess.portion === 1
+			? r.reprocess.perUnit - escrowPerUnit
+			: null; // melt only in full batches; a leftover buy cannot melt
+	return {
+		escrowPerUnit,
+		net,
+		meltNet,
+		loses: net < 0 && !(meltNet != null && meltNet > 0),
+	};
+}
+/* Expected ISK/day of keeping an existing buy order, used only to decide
+   whether cancelling it for a new order frees a slot that earns more.
+   The order's buy broker fee was paid when it was placed and cancelling
+   does not refund it, so it is sunk and NOT charged again here: keep
+   compares the exit net against the escrow at o.price (what cancelling
+   returns). The new order's ISK/day includes its own new broker fee, so
+   the comparison charges the replacement setup fee once and does not
+   double-charge the old order's sunk one. Uses the order's place in the
+   buy queue. Zero when the order is not expected to pay. */
+function existingOrderIskPerDay(r, o) {
+	const F = r.fees;
+	const steady = Math.max(0, r.steadyVol != null ? r.steadyVol : r.volDay || 0);
+	if (!(steady > 0)) return 0;
+	const myIds = new Set(r.myBuyOrders.map((x) => x.order_id));
+	const escrowPerUnit = o.price; // old buy broker fee is sunk; cancel returns escrow
+	const placedSellNet =
+		r.sellKnown && r.sellPriceForMe != null
+			? r.sellPriceForMe * (1 - F.salesTax - F.broker)
+			: null;
+	const instSellNet =
+		r.instantSellPrice != null
+			? r.instantSellPrice * (1 - F.salesTax)
+			: null;
+	const bestExit =
+		placedSellNet == null && instSellNet == null
+			? null
+			: Math.max(
+					placedSellNet == null ? -Infinity : placedSellNet,
+					instSellNet == null ? -Infinity : instSellNet,
+				);
+	let unitGain = bestExit == null ? -Infinity : bestExit - escrowPerUnit;
+	if (r.reprocess && r.reprocess.perUnit > 0) {
+		const portion = Math.max(1, r.reprocess.portion || 1);
+		if (batchQty(portion, o.volume_remain) > 0)
+			unitGain = Math.max(unitGain, r.reprocess.perUnit - escrowPerUnit);
+	}
+	if (!(unitGain > 0)) return 0;
+	const ahead = queueAheadOf(r.book.buys, true, o.price, myIds);
+	const afterQueue = Math.max(0, steady - ahead);
+	const share = ahead > 0 ? Math.max(afterQueue, steady * 0.25) : steady;
+	const qty = Math.min(share, o.volume_remain || 0);
+	return unitGain * Math.max(0, qty);
+}
+/* Text for cancelling an existing buy order only because a new order is
+   expected to make more ISK/day, freeing its slot for that order. */
+function replacementCancelText(o, repl) {
+	const oldPart =
+		repl.oldIskPerDay > 0
+			? `more than this order's ${fmtIsk(repl.oldIskPerDay)}/day`
+			: "while this order is not expected to make a profit";
+	return `Cancel your buy at ${fmtIsk(o.price)} for ${fmtNum(o.volume_remain)} units to free one order slot for ${repl.newName}: that new order is expected to make ${fmtIsk(repl.newIskPerDay)}/day after its own broker fee, ${oldPart} (the cancelled order's already-paid broker fee is not refunded). Cancelling returns the escrowed ISK; cancel this first, then place the new order.`;
 }
 /* Sales for the materials a reprocess step gives back. For each
    material, pick the better net per unit: instant sale to the best
@@ -4455,7 +4748,8 @@ function meltSaleSteps(r, list, slotOk, tradeCap) {
 	}
 	return out;
 }
-function buildActions(r) {
+function buildActions(r, opts) {
+	const discoverSlots = !!(opts && opts.discoverSlots);
 	/* Only actions the user can perform right now are returned:
 	 * - buy: docked + connected, a free order slot, wallet covers the full
 	 *   quantity at the target price plus the broker fee, and the flip
@@ -4472,10 +4766,16 @@ function buildActions(r) {
 	const steps = [];
 	if (!state.hasAuth || state.docked !== true || !state.hubId) return steps;
 	const freeSlots = freeOrderSlots() ?? 0;
+	// Discovery (buildRows / applySlotBudget) asks what new orders could
+	// use a slot, even when all slots are full, so the budget can compare
+	// them with existing orders to cancel. After the budget ran, a row's
+	// granted/denied steps decide; an unbudgeted call still needs a slot
+	// free now.
+	const slotGateOpen = discoverSlots || !!r._slotBudgeted || freeSlots > 0;
 	// Row-level gate for the placed buy and placed melt buy. Other
 	// new orders (placed sells) are granted one by one in
 	// applySlotBudget; their denial set is checked at push time.
-	const slotOk = freeSlots > 0 && r.slotGranted !== false;
+	const slotOk = slotGateOpen && r.slotGranted !== false;
 	// A sell with no sell order open yet is a NEW order: it needs a slot,
 	// even if slotGranted was never set (a row built before applySlotBudget).
 	const sellNeedsSlot = !r.mySellOrders.length;
@@ -4487,54 +4787,38 @@ function buildActions(r) {
 	// buys; this set gates every other new-order step (placed sells
 	// of held stock and of melt materials).
 	const slotDenied = r._slotDeniedSteps || null;
-	const slotKeyOf = (a) => `${r.typeId}:${a.kind}:${a.orderId ?? ""}${a.matTypeId != null ? ":m" + a.matTypeId : ""}${a.instant ? ":i" : ""}`;
 	// Placed held-stock sell: join your own order needs no slot. A new
 	// order needs one granted slot for this step (or, before any
 	// grant ran, at least one free slot now).
-	const sellSlotOk = !sellNeedsSlot || (slotDenied == null ? freeSlots > 0 : !(slotDenied && slotDenied.has(r.typeId + ":sell:")));
+	const sellSlotOk =
+		!sellNeedsSlot ||
+		(slotDenied == null
+			? slotGateOpen
+			: !(slotDenied && slotDenied.has(r.typeId + ":sell:")));
 	const payableOk = (a) =>
 		cap > 0 &&
 		actionUpfrontCost(r, a) <= cap &&
 		!(deniedSteps && deniedSteps.has(stepKey(a)));
 
-	// Your buy orders: reprice only if beaten; cancel only if it loses
-	// money on every plan: sell as-is AND buy-to-melt. A buy placed for
-	// the melt (Synth X-Instinct Booster) can lose on the sell flip yet
-	// pay after melting, so a sell-only test told the user to cancel
-	// the order the tool itself had just told him to place.
-		for (const o of r.myBuyOrders) {
-		const buyCost = o.price * (1 + r.fees.broker);
-		// Best sale you can still get: a placed sell after its fees, or
-		// an instant sell to the best buy after sales tax only. The
-		// cancel test uses the better one, so a buy is not cancelled
-		// when the instant sale still pays.
-		const instSellNet =
-			r.instantSellPrice != null
-				? r.instantSellPrice * (1 - r.fees.salesTax)
-				: null;
-		const placedSellNet = r.sellKnown
-			? r.sellPriceForMe * (1 - r.fees.salesTax - r.fees.broker)
-			: null;
-		const net =
-			placedSellNet == null && instSellNet == null
-				? -Infinity
-				: Math.max(
-						placedSellNet == null ? -Infinity : placedSellNet,
-						instSellNet == null ? -Infinity : instSellNet,
-					) - buyCost;
-		const meltNet =
-			r.reprocess && r.reprocess.portion === 1
-				? r.reprocess.perUnit - buyCost
-				: null; // melt only in full batches; a leftover buy cannot melt
-		const loses = net < 0 && !(meltNet != null && meltNet > 0);
+	// Your buy orders: reprice only if beaten; cancel if it loses money
+	// on every plan (sell as-is AND buy-to-melt), if it is dead, or when
+	// the slot budget picked it to free a slot for a better ISK/day new
+	// order. A buy placed for the melt (Synth X-Instinct Booster) can
+	// lose on the sell flip yet pay after melting, so a sell-only test
+	// told the user to cancel the order the tool itself had just told
+	// him to place.
+	for (const o of r.myBuyOrders) {
+		const { net, loses } = buyOrderCancelInfo(r, o);
 		const dead = isDeadBuyOrder(o);
 		const waitMs = operationWaitMs(o);
+		const repl =
+			r._replacementCancels && r._replacementCancels.get(o.order_id);
 		if (o.is_buy_order && (loses || dead)) {
 			const text = dead && !loses
 				? `Cancel your buy at ${fmtIsk(o.price)} for ${fmtNum(o.volume_remain)} units. It has had no fills for ${Math.round(daysOld(o.issued))} days, so it ties up ${fmtIsk(o.price * o.volume_remain)} and one order slot.`
 				: !isFinite(net)
 					? `Cancel your buy at ${fmtIsk(o.price)} for ${fmtNum(o.volume_remain)} units. No usable sale price is known here, so the melt test decides this cancel.`
-					: `Cancel your buy at ${fmtIsk(o.price)} for ${fmtNum(o.volume_remain)} units. You would lose ${fmtIsk(Math.abs(net))} per unit at the sell price of ${fmtIsk(r.sellKnown ? r.sellPriceForMe : null)}.`;
+					: `Cancel your buy at ${fmtIsk(o.price)} for ${fmtNum(o.volume_remain)} units. Selling at ${fmtIsk(r.sellKnown ? r.sellPriceForMe : null)} would return ${fmtIsk(Math.abs(net))} less per unit than cancelling returns in escrow; the broker fee already paid is not refunded either way.`;
 			if (waitMs > 0) {
 				scheduleDelayRefresh(Date.now() + waitMs);
 				steps.push(
@@ -4551,6 +4835,28 @@ function buildActions(r) {
 					qty: o.volume_remain,
 					price: o.price,
 					orderId: o.order_id,
+					text,
+				});
+			}
+		} else if (repl) {
+			const text = replacementCancelText(o, repl);
+			if (waitMs > 0) {
+				scheduleDelayRefresh(Date.now() + waitMs);
+				steps.push(
+					waitStep(
+						o,
+						"cancel",
+						`${text} You cannot do this yet: the operation delay ends in ${fmtWait(waitMs)}.`,
+						waitMs,
+					),
+				);
+			} else {
+				steps.push({
+					kind: "cancel",
+					qty: o.volume_remain,
+					price: o.price,
+					orderId: o.order_id,
+					short: `${fmtNum(o.volume_remain)} × ${fmtPrice(o.price)} → frees slot for ${repl.newName}`,
 					text,
 				});
 			}
@@ -4585,14 +4891,12 @@ function buildActions(r) {
 	// Fresh buy: only with a free slot, enough wallet for the minimum (1 unit),
 	// decent steady volume (see hasBadVolumeForBuy), and a target price that
 	// still pays after fees (one tick above the best
-	// competitor buy may not). Never when you already hold units at this hub:
-	// the sell step below is the action for stock in the hangar, and showing
-	// BUY too would ask for a second slot and a second purchase of an item
-	// you already have.
-	// Fresh buy (placed order) needs a free slot. Buy-to-melt is instant
-	// (fulfils the lowest sell order): no slot, no broker fee, so it gets
-	// its own gate below and does not need slotOk, an open-buy block, or
-	// steady volume — the game fills it now, at the lowest sell price.
+	// competitor buy may not). Stock you already hold at this hub does not
+	// block a fresh buy when buying still pays: the held sell/melt step and
+	// the buy step can both appear, and you pick what to do with each unit.
+	// Fresh buy (placed order) needs a free slot. An instant buy-to-melt
+	// (fulfils the lowest sell order) needs no slot, no open-buy block,
+	// and no steady volume.
 	const instantBuyPrice = r.instantBuyPrice ?? null;
 	const instantMeltPays =
 		instantBuyPrice != null &&
@@ -4601,16 +4905,14 @@ function buildActions(r) {
 		r.reprocess.instantBuyCost != null &&
 		r.reprocess.perUnit - r.reprocess.instantBuyCost > 0 &&
 		!r.mySellOrders.length &&
-		r.heldHubQty <= 0 &&
 		r.buyQtyPlan > 0;
-		const placedBuyOk =
+	const placedBuyOk =
 		!hasOpenBuyOrder(r) &&
 		!r.mySellOrders.length &&
-		r.heldHubQty <= 0 &&
 		slotOk &&
 		r.buyQtyPlan > 0 &&
 		!r.badVolume;
-	// No placed-buy path (no slot, open buy, bad volume, held stock): the
+	// No placed-buy path (no slot, open buy, bad volume): the
 	// instant melt can still show. The placed melt cannot, as it is
 	// a placed buy. When the placed path exists, the choice below
 	// picks between the two sides. A plain instant flip is not offered:
@@ -4661,7 +4963,7 @@ function buildActions(r) {
 				gain: lad0.totalGain,
 			});
 			for (const ms of meltSaleSteps(r, steps[steps.length - 1].list, slotOk, tradeCap))
-				if (!(slotDenied && slotDenied.has(slotKeyOf(ms)))) steps.push(ms);
+				if (!(slotDenied && slotDenied.has(slotStepKey(r, ms)))) steps.push(ms);
 		}
 	}
 	// Fresh buy: placed buy to melt or placed flip. The instant melt
@@ -4774,7 +5076,7 @@ function buildActions(r) {
 					gain: placedMeltGain * qty,
 				});
 				for (const ms of meltSaleSteps(r, steps[steps.length - 1].list, slotOk, tradeCap))
-					if (!(slotDenied && slotDenied.has(slotKeyOf(ms)))) steps.push(ms);
+					if (!(slotDenied && slotDenied.has(slotStepKey(r, ms)))) steps.push(ms);
 			} else {
 			qty = meltLad.qty;
 			const lvlTxtM = meltLad.levelsUsed > 1 ? ` Prices paid: ${meltLad.picks.map((p) => `${fmtNum(p.qty)} at ${fmtIsk(p.price)}`).join(", ")}.` : "";
@@ -4791,7 +5093,7 @@ function buildActions(r) {
 				gain: meltLad.totalGain,
 			});
 			for (const ms of meltSaleSteps(r, steps[steps.length - 1].list, slotOk, tradeCap))
-				if (!(slotDenied && slotDenied.has(slotKeyOf(ms)))) steps.push(ms);
+				if (!(slotDenied && slotDenied.has(slotStepKey(r, ms)))) steps.push(ms);
 			}
 		} else if (
 			qty > 0 &&
@@ -4855,7 +5157,7 @@ function buildActions(r) {
 					text: `Sell ${fmtNum(qty)} you already hold here instantly for ${fmtIsk(r.instantSellPrice)} each (total ${fmtIsk(qty * r.instantSellPrice)}), to the highest buy order here. No broker fee, no order slot. ${placedNetUnit == null ? "No placed sell pays here." : `The placed sell pays ${fmtIsk(placedNetUnit)} per unit; this instant sell pays ${fmtIsk(instantNetUnit)} per unit, so it wins.`} Only buy orders at the best price are used; units past their volume are not sold.${meltTxt}`,
 				});
 			}
-		} else if (r.sellKnown && r.sellPriceForMe != null && sellSlotOk && !(slotDenied && slotDenied.has(slotKeyOf({ kind: "sell" })))) {
+		} else if (r.sellKnown && r.sellPriceForMe != null && sellSlotOk && !(slotDenied && slotDenied.has(slotStepKey(r, { kind: "sell" })))) {
 			const netUnit = r.sellPriceForMe * (1 - r.fees.salesTax - r.fees.broker);
 			let qty =
 				r._sellQtyCap != null
@@ -4887,6 +5189,9 @@ function buildActions(r) {
 				: state.hubIsUpwell
 					? ` Player-structure reprocessing tax is set by the owner; assumed 0% here.`
 					: "";
+		const hasFreshMelt = steps.some(
+			(a) => a.kind === "reprocess" && a.buyToMelt,
+		);
 		if (qty > 0)
 			steps.push({
 				kind: "reprocess",
@@ -4897,9 +5202,12 @@ function buildActions(r) {
 				list: rp.list.map((m) => ({ ...m, qty: m.qtyPerUnit * qty })),
 				gain: rp.gainHeld * qty,
 			});
-		if (qty > 0)
+		// If a fresh buy-to-melt step already listed material sales, do not
+		// list the same materials again for the held units: those sale steps
+		// would collide in the slot budget and show duplicate buttons.
+		if (qty > 0 && !hasFreshMelt)
 			for (const ms of meltSaleSteps(r, steps[steps.length - 1].list, slotOk, tradeCap))
-				if (!(slotDenied && slotDenied.has(slotKeyOf(ms)))) steps.push(ms);
+				if (!(slotDenied && slotDenied.has(slotStepKey(r, ms)))) steps.push(ms);
 	}
 	// Final guard: no placed buy step may survive bad volume or an open
 	// buy order for this item, even if a budget pass rebuilt the step.
@@ -4916,6 +5224,7 @@ function buildActions(r) {
 		}
 	}
 	for (const o of r.mySellOrders) {
+		const waitMs = operationWaitMs(o);
 		if (
 			r.sellTargetExMe != null &&
 			o.price > r.sellTargetExMe &&
@@ -4929,7 +5238,6 @@ function buildActions(r) {
 				orderId: o.order_id,
 				text: `Reprice your sell: change ${fmtIsk(o.price)} to ${fmtIsk(r.sellPriceForMe)} for ${fmtNum(o.volume_remain)} units. ${fmtIsk(r.sellTargetExMe)} is lower than you.`,
 			};
-			const waitMs = operationWaitMs(o);
 			if (waitMs > 0) {
 				scheduleDelayRefresh(Date.now() + waitMs);
 				steps.push(
@@ -4956,8 +5264,8 @@ function buildActions(r) {
 			const a = steps[i];
 			if (a.instant) continue;
 			if ((a.kind === "buy" || (a.kind === "reprocess" && a.buyToMelt) || a.kind === "sell") && actionNeedsSlot(r, a)) {
-				if (deniedSet && deniedSet.has(slotKeyOf(a))) steps.splice(i, 1);
-				else if (!deniedSet && freeSlots <= 0) steps.splice(i, 1);
+				if (deniedSet && deniedSet.has(slotStepKey(r, a))) steps.splice(i, 1);
+				else if (!discoverSlots && !r._slotBudgeted && !deniedSet && freeSlots <= 0) steps.splice(i, 1);
 			}
 		}
 	}
