@@ -1257,6 +1257,32 @@ function heldQtyIndexAtHub() {
 	heldIndexCache = { hubId: state.hubId, assets, corpAssets, map };
 	return map;
 }
+/* Reload your personal and corporation assets so held quantities
+   reflect recent in-game buys (e.g. instant buys) without waiting
+   for the slower character-data refresh. ESI answers from its cache
+   when the data is still fresh, so this is cheap. */
+async function refreshAssets() {
+	if (!state.charId) return;
+	try {
+		const assets = await esi(`/characters/${state.charId}/assets/`, {
+			auth: true,
+			paginateAll: true,
+		});
+		state.assets = Array.isArray(assets) ? assets : state.assets;
+	} catch {
+		/* keep the last good assets */
+	}
+	if (state.corpId) {
+		try {
+			await loadCorporationAssets(state.corpId);
+		} catch {
+			/* keep the last good corp assets */
+		}
+	}
+	for (const a of state.assets || []) state.myTypes.add(a.type_id);
+	for (const a of state.corpAssets || []) state.myTypes.add(a.type_id);
+	heldIndexCache = null;
+}
 /* Types with stock at this hub (your items, corp hangar, or corp
    deliveries): history is fetched for them too, so the sell guard can
    apply even when the item is no buy flip. */
@@ -2501,6 +2527,9 @@ async function analyze() {
 	state.analyzePending = false;
 	try {
 		readHubControls();
+		// Refresh your held stock so quantities reflect recent buys
+		// (e.g. an instant buy) before the rows are rebuilt.
+		if (state.hasAuth) await refreshAssets();
 		if (!state.hubId || !state.regionId) {
 			progress(null);
 			setStatus(
@@ -2591,6 +2620,13 @@ async function analyze() {
 				? byType.get(o.type_id).buys
 				: byType.get(o.type_id).sells
 			).push(o);
+		}
+		// Items you already hold at this hub keep a row even when their
+		// market orders are gone (e.g. after an instant buy), so the tool
+		// can still offer reprocessing the stock you now own.
+		if (state.hasAuth) {
+			for (const tid of heldTypeIdsAtHub())
+				if (!byType.has(tid)) byType.set(tid, { buys: [], sells: [] });
 		}
 		const typeIds = [...byType.keys()];
 		progress(0.66, `Resolving ${typeIds.length} item names…`);
@@ -2727,6 +2763,13 @@ async function applyFilters() {
 	if (state.hasAuth) {
 		await loadAdjustedPrices();
 		await loadReprocessing(state.byType);
+	}
+	// Items you hold at this hub keep a row even when their market
+	// orders are gone, so reprocessing your stock stays on offer.
+	if (state.hasAuth && state.byType) {
+		for (const tid of heldTypeIdsAtHub())
+			if (!state.byType.has(tid))
+				state.byType.set(tid, { buys: [], sells: [] });
 	}
 	const wanted = new Set([
 		...prefilterCandidates(state.byType),
@@ -2920,7 +2963,9 @@ function buildRows(byType, hist) {
 		const name = state.names.get(tid) || "Type " + tid;
 		const bestBuy = bestOf(book.buys, true);
 		const bestSell = bestOf(book.sells, false);
-		if (bestBuy == null && bestSell == null) continue;
+		const isHeldType =
+			state.hasAuth && heldTypeIdsAtHub().has(tid);
+		if (bestBuy == null && bestSell == null && !isHeldType) continue;
 		const buyBid = bestBuy == null ? (bestSell ?? 0) : overbid(bestBuy); // beat the top buy by a tick; no buy order: fall back to lowest sell so a buy-to-melt row can still form
 		const sellAskRaw = bestSell == null ? null : undercut(bestSell); // beat the lowest sell by a tick; no sell order: null (no known sell price)
 		// Round-trip economics for 1 unit: buy at buyBid (pay broker on buy order), sell at sellAsk (sales tax + broker on sell order? broker is paid on order creation)
@@ -3162,7 +3207,7 @@ function buildRows(byType, hist) {
 			// one the tool picks, buildActions shows that one only.
 			const heldBase =
 				sellNet == null && instantSellPrice == null
-					? buyCost
+					? 0
 					: Math.max(
 							sellNet == null ? -Infinity : sellNet,
 							instantSellPrice == null
@@ -3346,9 +3391,7 @@ function buildRows(byType, hist) {
 			continue;
 		rows.push(row);
 	}
-	applySlotBudget(rows); // place new orders within free slots, cancelling lower-ISK/day orders when needed
-	applyCapitalBudget(rows); // steps only up to your wallet balance, buy-to-melt then held stock then buys
-	pruneOrphanReplacementCancels(rows); // keep a cancel only if its replacement order still fits the wallet
+	reconcileBudgets(rows); // slots then wallet, until every granted slot is used by a step in the plan
 	// Default order is cancels first (freeing a slot/escrow before new
 	// orders), then buy-to-melt, then melt or sell of stock you hold,
 	// then best ISK/day: the user can still re-sort by any column.
@@ -4444,6 +4487,49 @@ function pruneOrphanReplacementCancels(rows) {
 		for (let i = rows.length - 1; i >= 0; i--)
 			if (!buildActions(rows[i]).length) rows.splice(i, 1);
 }
+/* The slot budget runs before the wallet budget, so it can grant a slot
+   to a new order the wallet then cannot fund, or to a row that ends up
+   with no steps at all. That slot is lost: the next new order is denied
+   and the plan cancels an existing buy order to free a slot that is
+   already free, which is exactly the advice to avoid. Re-run the slot
+   budget after the wallet budget (and the orphan-cancel prune) until
+   every granted slot is used by a step that is still in the plan. The
+   later passes see the quantities and rows the wallet budget left, so
+   the candidate list only shrinks and the loop ends after one or two
+   passes in practice. */
+function reconcileBudgets(rows) {
+	for (let pass = 0; pass < 4; pass++) {
+		applySlotBudget(rows); // place new orders within free slots, cancelling lower-ISK/day orders when needed
+		// New-order steps the slot budget just granted a slot.
+		const granted = new Map();
+		for (const r of rows) {
+			const keys = new Set();
+			for (const a of buildActions(r, { discoverSlots: true }))
+				if (actionNeedsSlot(r, a)) keys.add(slotStepKey(r, a));
+			if (keys.size) granted.set(r, keys);
+		}
+		applyCapitalBudget(rows); // steps only up to your wallet balance, buy-to-melt then held stock then buys
+		pruneOrphanReplacementCancels(rows); // keep a cancel only if its replacement order still fits the wallet
+		// A granted step the wallet budget dropped (or shrank away) was
+		// not really a new order: give its slot to the next candidate
+		// instead of cancelling an existing order for it.
+		let wasted = false;
+		for (const [r, keys] of granted) {
+			const live = new Set(
+				buildActions(r)
+					.filter((a) => actionNeedsSlot(r, a))
+					.map((a) => slotStepKey(r, a)),
+			);
+			for (const k of keys)
+				if (!live.has(k)) {
+					wasted = true;
+					break;
+				}
+			if (wasted) break;
+		}
+		if (!wasted) break;
+	}
+}
 /* Operation delay: an order can be changed or cancelled only 5 minutes
    after you place or change it (the in-game "Operation Delay" dialog).
    ESI has no last-modified field, but changing a price resets the
@@ -5198,7 +5284,7 @@ function buildActions(r, opts) {
 				qty,
 				price: rp.perUnit,
 				short: `+${fmtIsk(rp.gainHeld * qty)} more`,
-				text: `Reprocess ${fmtNum(qty)} you hold here instead of selling as-is: you get ${outTxt}, worth ${fmtIsk(rp.perUnit * qty)} when sold instantly to existing buy orders, after sales tax and reprocessing tax, at ${fmtPct(rp.yieldPct / 100, 0)} yield, ${fmtIsk(rp.gainHeld)} more per unit than selling for ${fmtIsk(rp.netPerUnit)} each.${taxTxt} (Yield assumes a 50% base: a plain station, or an Upwell structure with no rig counted.)`,
+				text: `Reprocess ${fmtNum(qty)} you hold here${rp.netPerUnit > 0 ? ` instead of selling as-is for ${fmtIsk(rp.netPerUnit)} each` : ""}: you get ${outTxt}, worth ${fmtIsk(rp.perUnit * qty)} when sold instantly to existing buy orders, after sales tax and reprocessing tax, at ${fmtPct(rp.yieldPct / 100, 0)} yield${rp.netPerUnit > 0 ? `, ${fmtIsk(rp.gainHeld)} more per unit than selling as-is` : ""}.${taxTxt} (Yield assumes a 50% base: a plain station, or an Upwell structure with no rig counted.)`,
 				list: rp.list.map((m) => ({ ...m, qty: m.qtyPerUnit * qty })),
 				gain: rp.gainHeld * qty,
 			});
