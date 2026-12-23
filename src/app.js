@@ -5197,22 +5197,25 @@ function buildActions(r, opts) {
 	}
 
 	// meltHeld is set below when melting stock you hold beats selling
-	// it as-is. It no longer replaces the SELL step: both choices show,
-	// so you can pick sell or reprocess at once. It needs no text
-	// wait for the stock list to refresh; heldHubQty is already in the row.
+	// it as-is.
 	const meltHeld =
 		r.heldHubQty > 0 &&
 		!r.mySellOrders.length &&
 		r.reprocess &&
 		r.reprocess.gainHeld > 0 &&
 		batchQty(r.reprocess.portion, r.heldHubQty) > 0; // at least one full batch held
+	// When reprocessing pays more, only suggest selling the units that
+	// cannot form a full reprocessing batch (the leftovers). Full batches
+	// are offered as reprocess only, so the two options never overlap.
+	const heldSellQty = meltHeld
+		? r.heldHubQty - batchQty(r.reprocess.portion, r.heldHubQty)
+		: r.heldHubQty;
 	// Sell stock already held here (yours, the corp hangar, or corp
 	// deliveries): only when you have no sell order open for this item.
 	// If an order is open, it already sells the item; extra held units
 	// join it only when the game asks for more. A new sell order also
-	// needs a free slot. Both are shown when melt pays more; pick one
-	// for a given unit, do not do both with the same unit.
-	if (r.heldHubQty > 0 && !r.mySellOrders.length) {
+	// needs a free slot.
+	if (heldSellQty > 0 && !r.mySellOrders.length) {
 		const placedNetUnit =
 			r.sellKnown && r.sellPriceForMe != null
 				? r.sellPriceForMe * (1 - r.fees.salesTax - r.fees.broker)
@@ -5224,17 +5227,21 @@ function buildActions(r, opts) {
 		const instantWin =
 			instantNetUnit != null &&
 			(placedNetUnit == null || instantNetUnit >= placedNetUnit);
-		const depth = r.instantSellDepth ?? r.heldHubQty;
+		const depth =
+			r.instantSellDepth != null
+				? Math.min(r.instantSellDepth, heldSellQty)
+				: heldSellQty;
 		if (instantWin && depth > 0) {
 			let qty =
 				r._sellQtyCap != null
-					? Math.min(r.heldHubQty, depth, r._sellQtyCap)
-					: Math.min(r.heldHubQty, depth);
+					? Math.min(heldSellQty, depth, r._sellQtyCap)
+					: Math.min(heldSellQty, depth);
 			qty = qtyWithinCash(r, "sell-instant", qty, r.instantSellPrice, tradeCap);
 			if (qty > 0 && instantNetUnit > 0 && !belowAvg(r, r.instantSellPrice)) {
-				const meltTxt = meltHeld
-					? ` Or reprocess the full batches below (${fmtNum(batchQty(r.reprocess.portion, r.heldHubQty))} of your ${fmtNum(r.heldHubQty)}) for ${fmtIsk(r.reprocess.gainHeld * batchQty(r.reprocess.portion, r.heldHubQty))} more. Pick one for a given unit.`
-					: "";
+				const meltTxt =
+					meltHeld && heldSellQty === r.heldHubQty
+						? ` Or reprocess the full batches below (${fmtNum(batchQty(r.reprocess.portion, r.heldHubQty))} of your ${fmtNum(r.heldHubQty)}) for ${fmtIsk(r.reprocess.gainHeld * batchQty(r.reprocess.portion, r.heldHubQty))} more. Pick one for a given unit.`
+						: "";
 				steps.push({
 					kind: "sell",
 					instant: true,
@@ -5247,15 +5254,15 @@ function buildActions(r, opts) {
 			const netUnit = r.sellPriceForMe * (1 - r.fees.salesTax - r.fees.broker);
 			let qty =
 				r._sellQtyCap != null
-					? Math.min(r.heldHubQty, r._sellQtyCap)
-					: r.heldHubQty;
+					? Math.min(heldSellQty, r._sellQtyCap)
+					: heldSellQty;
 			qty = qtyWithinCash(r, "sell", qty, r.sellPriceForMe, tradeCap);
 			if (qty > 0 && netUnit > 0 && !belowAvg(r, r.sellPriceForMe)) {
 				steps.push({
 					kind: "sell",
 					qty,
 					price: r.sellPriceForMe,
-					text: meltHeld
+					text: meltHeld && heldSellQty === r.heldHubQty
 						? `Sell ${fmtNum(qty)} you already hold here for ${fmtIsk(r.sellPriceForMe)} each (total ${fmtIsk(qty * r.sellPriceForMe)}), or reprocess the full batches below (${fmtNum(batchQty(r.reprocess.portion, r.heldHubQty))} of your ${fmtNum(r.heldHubQty)}) for ${fmtIsk(r.reprocess.gainHeld * batchQty(r.reprocess.portion, r.heldHubQty))} more. Pick one for a given unit.${r.sellTargetExMe != null ? " One tick below the lowest sell of " + fmtIsk(r.bestSellExMe != null ? r.bestSellExMe : r.sellTargetExMe) + "." : ""}`
 						: `Sell ${fmtNum(qty)} you already hold here for ${fmtIsk(r.sellPriceForMe)} each (total ${fmtIsk(qty * r.sellPriceForMe)}).${r.sellTargetExMe != null ? " One tick below the lowest sell of " + fmtIsk(r.bestSellExMe != null ? r.bestSellExMe : r.sellTargetExMe) + "." : ""}`,
 				});
