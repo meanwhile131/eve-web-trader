@@ -4143,11 +4143,73 @@ function applyCapitalBudget(rows) {
 		r._buyQtyCap = null;
 		r._sellQtyCap = null;
 		r._unaffordSteps = null;
+		r._cashCancels = null;
 	}
 	const deniedOf = (r) => {
 		if (!r._unaffordSteps) r._unaffordSteps = new Set();
 		return r._unaffordSteps;
 	};
+	// Credit the escrow returned by buy orders this plan already cancels
+	// (losing/dead buys and replacement cancels chosen for a slot). A
+	// cancel returns the escrowed ISK, so that cash is available for the
+	// sell-side steps funded below.
+	for (const r of rows) {
+		for (const o of r.myBuyOrders || []) {
+			const info = buyOrderCancelInfo(r, o);
+			const dead = isDeadBuyOrder(o);
+			const isAuto = info.loses || dead;
+			const isReplacement = !!(
+				r._replacementCancels && r._replacementCancels.has(o.order_id)
+			);
+			if (!(isAuto || isReplacement)) continue;
+			const escrow = (o.price || 0) * (o.volume_remain || 0);
+			if (!(escrow > 0)) continue;
+			remaining += escrow;
+			tradeRemaining += escrow;
+		}
+	}
+	// Free one buy order's escrow when cash is short for a sell or
+	// reprice step. Cancelling returns the escrowed ISK; pick the least
+	// valuable buy order still open. Returns true when an order was
+	// cancelled (and its escrow credited).
+	function freeOneBuyEscrow() {
+		const cands = [];
+		for (const rr of rows) {
+			for (const o of rr.myBuyOrders || []) {
+				const info = buyOrderCancelInfo(rr, o);
+				const dead = isDeadBuyOrder(o);
+				const already =
+					(info.loses || dead) ||
+					(rr._replacementCancels &&
+						rr._replacementCancels.has(o.order_id)) ||
+					(rr._cashCancels && rr._cashCancels.has(o.order_id));
+				if (already) continue;
+				const escrow = (o.price || 0) * (o.volume_remain || 0);
+				if (!(escrow > 0)) continue;
+				cands.push({
+					row: rr,
+					order: o,
+					escrow,
+					value: existingOrderIskPerDay(rr, o),
+				});
+			}
+		}
+		if (!cands.length) return false;
+		cands.sort(
+			(a, b) =>
+				a.value - b.value ||
+				a.escrow - b.escrow ||
+				(a.order.order_id || 0) - (b.order.order_id || 0),
+		);
+		const pick = cands[0];
+		remaining += pick.escrow;
+		tradeRemaining += pick.escrow;
+		if (!pick.row._cashCancels) pick.row._cashCancels = new Map();
+		pick.row._cashCancels.set(pick.order.order_id, {
+			escrow: pick.escrow,
+		});
+		return true;
+	}
 	// Pass 1 (tier 0): buy-to-melt steps, shown first. Pass 2 (tiers
 	// 1-3): cash-freeing steps — melts of held stock, sells, sell reprices
 	// and cancels — across every row. Pass 3 (tiers 4-5): buy reprices,
@@ -4157,7 +4219,12 @@ function applyCapitalBudget(rows) {
 	// sells, so a buy is never sized on money you do not have yet.
 	// New trades draw on tradeRemaining (wallet minus the repricing
 	// reserve); reprice steps draw on remaining (the full wallet).
-	for (const tier of [0, 1, 2, 3, 4, 5]) {
+	// Fund sell-side steps (sells and sell reprices) before buy-to-melt
+	// and buy-side steps, so placing/repricing sell orders is never
+	// starved by a buy that runs earlier in the same plan. Buy-to-melt
+	// and buys still rank first for display (stepPriority is unchanged);
+	// only the order in which cash is handed out changes here.
+	for (const tier of [1, 2, 3, 0, 4, 5]) {
 		for (const r of ordered) {
 			const rawSteps = stepsOf
 				.get(r)
@@ -4210,7 +4277,12 @@ function applyCapitalBudget(rows) {
 						if (q !== a.qty) r.buyQtyPlan = q;
 					}
 				} else if (a.kind === "sell") {
-					const q = qtyWithinCash(r, a.instant ? "sell-instant" : "sell", a.qty, a.price, tradeRemaining);
+					let q = qtyWithinCash(r, a.instant ? "sell-instant" : "sell", a.qty, a.price, tradeRemaining);
+					// If no cash for even one unit, free cash by cancelling a
+					// buy order (its escrow returns) and retry.
+					while (q === 0 && freeOneBuyEscrow()) {
+						q = qtyWithinCash(r, a.instant ? "sell-instant" : "sell", a.qty, a.price, tradeRemaining);
+					}
 					if (!a.forMaterial) r._sellQtyCap = q;
 					if (q > 0) {
 						const cost = actionUpfrontCost(r, {
@@ -4224,12 +4296,27 @@ function applyCapitalBudget(rows) {
 						if (q !== a.qty && !a.forMaterial) r.sellQtyPlan = q;
 					}
 				} else if (a.kind !== "cancel") {
-					const cost = actionUpfrontCost(r, a);
+					let cost = actionUpfrontCost(r, a);
+					while (cost > remaining && freeOneBuyEscrow()) cost = actionUpfrontCost(r, a);
 					if (cost <= remaining) remaining -= cost;
 					else deniedOf(r).add(stepKey(a));
 				}
 			}
 		}
+	}
+	// Drop cash-driven cancels whose sell/reprice step did not survive
+	// the funding pass, so a cancel is never suggested for nothing.
+	for (const r of rows) {
+		if (r._cashCancels) {
+			const live = buildActions(r).some(
+				(a) =>
+					a.kind === "sell" ||
+					a.kind === "reprice-sell" ||
+					a.kind === "reprice-buy",
+			);
+			if (!live) r._cashCancels = null;
+		}
+		if (r._cashCancels && !r._cashCancels.size) r._cashCancels = null;
 	}
 	for (const r of ordered) {
 		if (r._unaffordSteps && !r._unaffordSteps.size) r._unaffordSteps = null;
@@ -4508,7 +4595,7 @@ function reconcileBudgets(rows) {
 				if (actionNeedsSlot(r, a)) keys.add(slotStepKey(r, a));
 			if (keys.size) granted.set(r, keys);
 		}
-		applyCapitalBudget(rows); // steps only up to your wallet balance, buy-to-melt then held stock then buys
+		applyCapitalBudget(rows); // steps only up to your wallet balance; sell-side steps funded before buy-to-melt and buys
 		pruneOrphanReplacementCancels(rows); // keep a cancel only if its replacement order still fits the wallet
 		// A granted step the wallet budget dropped (or shrank away) was
 		// not really a new order: give its slot to the next candidate
@@ -4943,6 +5030,29 @@ function buildActions(r, opts) {
 					price: o.price,
 					orderId: o.order_id,
 					short: `${fmtNum(o.volume_remain)} × ${fmtPrice(o.price)} → frees slot for ${repl.newName}`,
+					text,
+				});
+			}
+		} else if (r._cashCancels && r._cashCancels.has(o.order_id)) {
+			const cc = r._cashCancels.get(o.order_id);
+			const text = `Cancel your buy at ${fmtIsk(o.price)} for ${fmtNum(o.volume_remain)} units to free ${fmtIsk(cc.escrow)} in escrow for placing or repricing sell orders (the broker fee already paid is not refunded). Cancel this first, then place or reprice the sell order.`;
+			if (waitMs > 0) {
+				scheduleDelayRefresh(Date.now() + waitMs);
+				steps.push(
+					waitStep(
+						o,
+						"cancel",
+						`${text} You cannot do this yet: the operation delay ends in ${fmtWait(waitMs)}.`,
+						waitMs,
+					),
+				);
+			} else {
+				steps.push({
+					kind: "cancel",
+					qty: o.volume_remain,
+					price: o.price,
+					orderId: o.order_id,
+					short: `${fmtNum(o.volume_remain)} × ${fmtPrice(o.price)} → frees ISK for sells`,
 					text,
 				});
 			}
