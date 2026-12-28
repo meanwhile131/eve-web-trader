@@ -2882,6 +2882,10 @@ function steadyScoreOf(volDay, steadyVol, activeDays30) {
    orders are not blocked: you still need sell, melt, reprice and
    cancel steps for them. */
 const MIN_ACTIVE_DAYS_FOR_BUY = 10; // traded on at least 10 of the last 30 days
+// Minimum total gain (ISK) for a buy-to-melt action to be suggested.
+// Buying and reprocessing for a tiny gain is not worth the effort and
+// the capital, so such actions are dropped.
+const MIN_MELT_GAIN_ISK = 50000;
 const MIN_STEADY_VOL_FOR_BUY = 1; // at least 1 unit on a steady (median) day
 function hasBadVolumeForBuy(r) {
 	if (r.steadyVol == null || r.activeDays30 == null) return true; // unknown volume blocks a fresh buy
@@ -3236,7 +3240,11 @@ function buildRows(byType, hist) {
 		// can be below one batch (100 for ore), so resize here: at least
 		// one batch if the wallet can pay for it, else 0, capped by one
 		// day of volume rounded up to whole batches and by the wallet.
-		if (row.reprocess && row.reprocess.gainBuy > 0) {
+		if (
+			row.reprocess &&
+			row.reprocess.gainBuy > 0 &&
+			row.reprocess.gainBuy * Math.max(1, row.buyQtyPlan || 1) >= MIN_MELT_GAIN_ISK
+		) {
 			const b = Math.max(1, row.reprocess.portion || 1);
 			const wantByVol = volDay > 0 ? Math.ceil(volDay / b) * b : b;
 			let q = Math.max(row.buyQtyPlan, wantByVol);
@@ -3249,7 +3257,12 @@ function buildRows(byType, hist) {
 		// The depth cap in reprocessValue depends on the planned quantity,
 		// which was just resized for whole batches. Recompute once with
 		// the new quantity so gain and rank use the capped value.
-		if (row.reprocess && row.reprocess.gainBuy > 0 && row.buyQtyPlan > 0) {
+		if (
+			row.reprocess &&
+			row.reprocess.gainBuy > 0 &&
+			row.reprocess.gainBuy * Math.max(1, row.buyQtyPlan || 1) >= MIN_MELT_GAIN_ISK &&
+			row.buyQtyPlan > 0
+		) {
 			const rv2 = reprocessValue(row, byType, new Map(matNetCache));
 			if (rv2 && rv2.perUnit > 0) {
 				const instantBuyCost2 = instantBuyAvg(rv2.perUnit, row.buyQtyPlan);
@@ -3269,7 +3282,12 @@ function buildRows(byType, hist) {
 		}
 		// Buy-to-melt rows rank by the melt gain, not by the (often negative)
 		// sell-as-is flip, so they sort and size like other paying buys.
-		if (row.reprocess && row.reprocess.gainBuy != null && row.reprocess.gainBuy > profitUnit) {
+		if (
+			row.reprocess &&
+			row.reprocess.gainBuy != null &&
+			row.reprocess.gainBuy > profitUnit &&
+			row.reprocess.gainBuy * Math.max(1, row.buyQtyPlan || 1) >= MIN_MELT_GAIN_ISK
+		) {
 			row.profitUnit = row.reprocess.gainBuy;
 			const meltUnitCost = row.reprocess.bestMeltInstant ? (row.reprocess.instantBuyCost ?? buyCost) : buyCost;
 			row.margin = meltUnitCost > 0 ? row.reprocess.gainBuy / meltUnitCost : 0;
@@ -5136,7 +5154,7 @@ function buildActions(r, opts) {
 			maxPrice: r.avgDay != null ? r.avgDay : undefined,
 			minPrice: r.avgDay != null ? r.avgDay / 3 : undefined,
 		}) : null;
-		if (lad0) {
+		if (lad0 && lad0.totalGain >= MIN_MELT_GAIN_ISK) {
 			const taxTxt0 =
 				rp0.taxRate > 0
 					? ` Reprocessing tax here: ${fmtPct(rp0.taxRate, 2)} of the melt value (${fmtIsk(rp0.taxPerUnit)} per unit${rp0.taxKnown ? "" : ", estimated from instant buy prices"}).`
@@ -5179,7 +5197,10 @@ function buildActions(r, opts) {
 		// branch below picks instant or placed by true per-unit gain; qty
 		// here is the placed batch size and only gates that branch, as
 		// the instant branch uses its own ladder quantity.
-		const meltPaysEarly = r.reprocess && r.reprocess.gainBuy > 0;
+		const meltPaysEarly =
+			r.reprocess &&
+			r.reprocess.gainBuy > 0 &&
+			r.reprocess.gainBuy * Math.max(1, r.buyQtyPlan || 1) >= MIN_MELT_GAIN_ISK;
 		if (meltPaysEarly) {
 			let mq =
 				r._buyQtyCap != null
@@ -5213,7 +5234,10 @@ function buildActions(r, opts) {
 			bestSellNetF == null ? -Infinity : bestSellNetF - unitCost;
 		const hasSell = r.sellKnown;
 		const sellPays = bestSellNetF != null && unitNet > 0;
-		const meltPays = r.reprocess && r.reprocess.gainBuy > 0; // either buy side pays; the winner is picked below by true gain
+		const meltPays =
+			r.reprocess &&
+			r.reprocess.gainBuy > 0 &&
+			r.reprocess.gainBuy * Math.max(1, r.buyQtyPlan || 1) >= MIN_MELT_GAIN_ISK; // either buy side pays; the winner is picked below by true gain
 		// Ladder walk for the instant melt option in this block. It stops
 		// at the first sell price that does not pay, so units never go
 		// past the orders that pay. The walk is repeated at the capped
@@ -5237,10 +5261,16 @@ function buildActions(r, opts) {
 		const useInstantMelt = meltInstantUsable && (!placedMeltUsable || meltLad.gainPerUnit > placedMeltGain);
 		const usePlacedMelt = placedMeltUsable && placedMeltGain > 0 && !useInstantMelt;
 		const bestMeltGainUnit = useInstantMelt ? meltLad.gainPerUnit : usePlacedMelt ? placedMeltGain : null;
+		const meltTotalGain = useInstantMelt
+			? meltLad.totalGain
+			: usePlacedMelt
+				? placedMeltGain * Math.max(1, qty || 1)
+				: 0;
 		if (
 			bestMeltGainUnit != null &&
 			(useInstantMelt || qty > 0) &&
-			(!sellPays || bestMeltGainUnit > unitNet)
+			(!sellPays || bestMeltGainUnit > unitNet) &&
+			meltTotalGain >= MIN_MELT_GAIN_ISK
 		) {
 			// Buy before reprocessing. If selling as-is also pays, the
 			// text says so; the buy step stays the comparison, not a
