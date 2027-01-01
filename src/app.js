@@ -5301,8 +5301,11 @@ function buildActions(r, opts) {
 					list: rp.list.map((m) => ({ ...m, qty: m.qtyPerUnit * qty })),
 					gain: placedMeltGain * qty,
 				});
-				for (const ms of meltSaleSteps(r, steps[steps.length - 1].list, slotOk, tradeCap))
-					if (!(slotDenied && slotDenied.has(slotStepKey(r, ms)))) steps.push(ms);
+				// No material sell steps for a placed buy-to-melt: its buy
+				// order must fill first, so the melt output cannot be obtained
+				// or sold now. Result sale steps are listed only for an
+				// instant buy-to-melt (the other branch) or for stock already
+				// held (the held-melt block below).
 			} else {
 			qty = meltLad.qty;
 			const lvlTxtM = meltLad.levelsUsed > 1 ? ` Prices paid: ${meltLad.picks.map((p) => `${fmtNum(p.qty)} at ${fmtIsk(p.price)}`).join(", ")}.` : "";
@@ -5422,8 +5425,12 @@ function buildActions(r, opts) {
 				: state.hubIsUpwell
 					? ` Player-structure reprocessing tax is set by the owner; assumed 0% here.`
 					: "";
-		const hasFreshMelt = steps.some(
-			(a) => a.kind === "reprocess" && a.buyToMelt,
+		// Only an instant buy-to-melt already lists the material sales that
+		// would otherwise be duplicated here. A placed buy-to-melt lists none
+		// (its order must fill first), so it must not suppress the held
+		// stock's own immediate material sales.
+		const hasInstantMelt = steps.some(
+			(a) => a.kind === "reprocess" && a.buyToMelt && a.instant,
 		);
 		if (qty > 0)
 			steps.push({
@@ -5435,10 +5442,12 @@ function buildActions(r, opts) {
 				list: rp.list.map((m) => ({ ...m, qty: m.qtyPerUnit * qty })),
 				gain: rp.gainHeld * qty,
 			});
-		// If a fresh buy-to-melt step already listed material sales, do not
-		// list the same materials again for the held units: those sale steps
-		// would collide in the slot budget and show duplicate buttons.
-		if (qty > 0 && !hasFreshMelt)
+		// If an instant buy-to-melt step already listed material sales, do
+		// not list the same materials again for the held units: those sale
+		// steps would collide in the slot budget and show duplicate buttons.
+		// A placed buy-to-melt adds none, so the held sales still show below
+		// it for the stock you can melt now.
+		if (qty > 0 && !hasInstantMelt)
 			for (const ms of meltSaleSteps(r, steps[steps.length - 1].list, slotOk, tradeCap))
 				if (!(slotDenied && slotDenied.has(slotStepKey(r, ms)))) steps.push(ms);
 	}
